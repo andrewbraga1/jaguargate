@@ -407,7 +407,13 @@ def main():
 
     vectors_path = os.path.join(script_dir, "test_vectors.json")
     mock_script_path = os.path.join(script_dir, "mock_upstream.py")
-    report_path = os.path.join(script_dir, "..", "findings", "full_campaign_report.json")
+    env_report_path = os.environ.get("JAGUARGATE_REPORT_PATH", "").strip()
+    arg_report_path = sys.argv[6].strip() if len(sys.argv) > 6 else ""
+    report_path = (
+        env_report_path
+        or arg_report_path
+        or os.path.join(script_dir, "..", "findings", "full_campaign_report.json")
+    )
 
     with open(vectors_path, "r", encoding="utf-8") as f:
         vectors = json.load(f)

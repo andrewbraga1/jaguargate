@@ -46,13 +46,48 @@ jobs:
       - name: Execute built-in OWASP & MCP Red-Teaming Suite (jgate pounce)
         run: ./jgate pounce
 
+      - name: Verify Gate 5 Runner File-Preservation & Cleanup Invariants
+        run: bash docs/security/jaguargate-audit-pack/reproduce/test_runner_preservation.sh
+
       - name: Execute Gate 5 Self-Contained 4-Stage Bilateral Audit Suite
-        run: bash docs/security/jaguargate-audit-pack/reproduce/run_reproduce.sh 4010 4020
+        env:
+          JAGUARGATE_REPORT_PATH: ${{ runner.temp }}/gate5-report-${{ github.run_id }}/full_campaign_report.json
+        run: |
+          REPORT_DIR="${RUNNER_TEMP}/gate5-report-${GITHUB_RUN_ID}"
+          rm -rf "$REPORT_DIR"
+          mkdir -p "$REPORT_DIR"
+          bash docs/security/jaguargate-audit-pack/reproduce/run_reproduce.sh 4010 4020
+
+      - name: Validate Fresh Gate 5 Report Provenance
+        id: gate5_provenance
+        if: always()
+        env:
+          REPORT_FILE: ${{ runner.temp }}/gate5-report-${{ github.run_id }}/full_campaign_report.json
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          if [[ ! -f "$REPORT_FILE" ]]; then
+            echo "No fresh Gate 5 report generated in this run (an earlier step failed before audit)."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+          with open(os.environ["REPORT_FILE"], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          prov = data.get("provenance") or {}
+          got_sha = prov.get("git_commit", "")
+          dirty = prov.get("git_dirty", True)
+          exp_sha = os.environ["EXPECTED_SHA"]
+          if got_sha != exp_sha or dirty is not False:
+              print(f"PROVENANCE MISMATCH: expected sha={exp_sha} dirty=False, got sha={got_sha} dirty={dirty}")
+              sys.exit(1)
+          print(f"Verified fresh CI report provenance: sha={got_sha} dirty={dirty}")
+          PY
+          echo "upload_ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload Gate 5 Bilateral Audit Report Artifact
-        if: always()
+        if: always() && steps.gate5_provenance.outputs.upload_ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: gate5-bilateral-report-${{ github.sha }}
-          path: docs/security/jaguargate-audit-pack/findings/full_campaign_report.json
+          path: ${{ runner.temp }}/gate5-report-${{ github.run_id }}/full_campaign_report.json
           if-no-files-found: error
