@@ -31,11 +31,14 @@
       "upstream_url": "http://127.0.0.1:11434",
       "upstream_unix_socket": "",
       "keep_alive_pool_size": 128,
-      "idle_conn_timeout_seconds": 90,
+      "idle_conn_timeout_sec": 90,
       "tls_verify": true
     },
     "mcp": {
       "enabled": true,
+      "transport": "http_sse",
+      "server_id": "",
+      "trust_client_server_header": false,
       "sanitize_external_resources": true,
       "max_rpc_batch_size": 20
     }
@@ -76,11 +79,13 @@
     "pii_vault": {
       "enabled": true,
       "restore_on_output": true,
+      "restore_secrets": false,
       "ttl_seconds": 300,
       "entities": {
         "cpf": true,
         "cnpj": true,
         "credit_card": true,
+        "phone": true,
         "email": false,
         "aws_keys": true,
         "api_secrets": true,
@@ -102,14 +107,8 @@
       "get_weather",
       "read_approved_docs"
     ],
-    "allowed_mcp_servers": [
-      "filesystem-readonly",
-      "postgres-analytics"
-    ],
-    "allowed_domains": [
-      "*.yourdomain.com",
-      "api.github.com"
-    ],
+    "allowed_mcp_servers": ["*"],
+    "allowed_domains": ["*"],
     "circuit_breaker": {
       "max_identical_tool_calls": 3,
       "window_seconds": 120,
@@ -121,11 +120,12 @@
       "emit_http_headers": true,
       "emit_http_trailers_on_stream": true,
       "emit_sse_warning_event": true,
-      "include_body_telemetry_field": false
+      "include_body_telemetry": false
     },
     "logging": {
       "level": "info",
       "format": "json",
+      "zero_trust_prompts": true,
       "zero_trust_redaction": true,
       "redaction_placeholder": "***[JG-REDACTED]***",
       "custom_patterns": [],
@@ -134,32 +134,26 @@
     "webhooks": {
       "enabled": false,
       "url": "${JAGUARGATE_WEBHOOK_URL}",
-      "trigger_severities": ["INTRUSION_ALERT"],
-      "rate_limit_per_minute": 30,
-      "batch_window_seconds": 5
+      "secret_hmac": "${JAGUARGATE_WEBHOOK_HMAC_SECRET}",
+      "trigger_on": ["INTRUSION_ALERT"]
     },
     "opentelemetry": {
       "enabled": false,
-      "prometheus_listen_addr": "127.0.0.1:9091"
+      "prometheus_listen": "127.0.0.1:9091",
+      "otlp_endpoint": ""
     }
   },
   "extensions": {
     "state_store": {
       "driver": "memory",
       "redis_url": "${JAGUARGATE_REDIS_URL}",
-      "aes_gcm_key_env": "${JAGUARGATE_STATE_AES_KEY}",
+      "aes_gcm_key_env": "JAGUARGATE_AES_KEY",
       "fail_open_to_local_memory": true
     },
     "wasm_plugins": {
       "enabled": false,
-      "directory": "./plugins/wasm",
-      "max_execution_timeout_ms": 2,
-      "max_memory_megabytes": 16
-    },
-    "community_signatures": {
-      "enabled": true,
-      "directory": "./plugins/signatures",
-      "hot_reload": true
+      "max_execution_time_ms": 2,
+      "modules": []
     }
   }
 }

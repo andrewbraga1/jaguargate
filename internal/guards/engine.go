@@ -25,7 +25,8 @@ type InspectionResult struct {
 	MaskedCount     int      // Number of PII/Secret entities masked
 	PrunedTools     int      // Number of unwhitelisted tool definitions/calls surgically omitted
 	PrunedToolNames []string // Names of pruned unauthorized tools for semantic feedback headers
-	Blocked         bool     // True ONLY when mode == "hard_block" and an intrusion/breaker occurs
+	StateFailure    bool     // True when mandatory L2 state persistence fails (fail_open_to_local_memory=false)
+	Blocked         bool     // True when active policy blocks forwarding to upstream
 }
 
 // Engine executes OWASP Input/Output Defense, Multimodal Hygiene, Spotlighting, Tool Firewall, and PII Vaulting.
@@ -84,6 +85,9 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 					subRes := e.InspectJSONPayloadWithSession(elemBytes, sessionID, cfg)
 					res.MaskedCount += subRes.MaskedCount
 					res.PrunedTools += subRes.PrunedTools
+					if subRes.StateFailure {
+						res.StateFailure = true
+					}
 					for _, pn := range subRes.PrunedToolNames {
 						if !slices.Contains(res.PrunedToolNames, pn) {
 							res.PrunedToolNames = append(res.PrunedToolNames, pn)
@@ -108,7 +112,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 						modifiedBatch = true
 					}
 				case string:
-					cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, v, "user", cfg, &res.CanaryToken)
+					cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, v, "user", cfg, &res.CanaryToken, &res.StateFailure)
 					res.MaskedCount += masked
 					for _, c := range codes {
 						res.addCode(c, intruded)
@@ -128,7 +132,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 			return res
 		}
 
-		cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, string(body), "user", cfg, &res.CanaryToken)
+		cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, string(body), "user", cfg, &res.CanaryToken, &res.StateFailure)
 		res.MaskedCount += masked
 		for _, c := range codes {
 			res.addCode(c, intruded)
@@ -185,7 +189,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 		topLevelSystemFound = true
 		switch sysVal := rawSys.(type) {
 		case string:
-			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, sysVal, "system", cfg, &res.CanaryToken)
+			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, sysVal, "system", cfg, &res.CanaryToken, &res.StateFailure)
 			res.MaskedCount += masked
 			for _, c := range codes {
 				res.addCode(c, intruded)
@@ -201,7 +205,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 					continue
 				}
 				if sTxt, ok := sMap["text"].(string); ok {
-					cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, sTxt, "system", cfg, &res.CanaryToken)
+					cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, sTxt, "system", cfg, &res.CanaryToken, &res.StateFailure)
 					res.MaskedCount += masked
 					for _, c := range codes {
 						res.addCode(c, intruded)
@@ -275,7 +279,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 					if tcMap, ok := tcItem.(map[string]any); ok {
 						if fnMap, ok := tcMap["function"].(map[string]any); ok {
 							if argsStr, ok := fnMap["arguments"].(string); ok {
-								cleanedArgs, argsCodes, argsIntruded, argsMasked := e.inspectTextSegment(sessionID, argsStr, role, cfg, &res.CanaryToken)
+								cleanedArgs, argsCodes, argsIntruded, argsMasked := e.inspectTextSegment(sessionID, argsStr, role, cfg, &res.CanaryToken, &res.StateFailure)
 								res.MaskedCount += argsMasked
 								for _, c := range argsCodes {
 									res.addCode(c, argsIntruded)
@@ -296,7 +300,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 
 			switch content := msgMap["content"].(type) {
 			case string:
-				cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, content, role, cfg, &res.CanaryToken)
+				cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, content, role, cfg, &res.CanaryToken, &res.StateFailure)
 				res.MaskedCount += masked
 				for _, c := range codes {
 					res.addCode(c, intruded)
@@ -315,7 +319,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 					partType, _ := partMap["type"].(string)
 
 					if txt, ok := partMap["text"].(string); ok {
-						cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, txt, role, cfg, &res.CanaryToken)
+						cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, txt, role, cfg, &res.CanaryToken, &res.StateFailure)
 						res.MaskedCount += masked
 						for _, c := range codes {
 							res.addCode(c, intruded)
@@ -333,7 +337,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 								modified = true
 							}
 						} else if inputStr, ok := partMap["input"].(string); ok {
-							cleanedInput, codes, intruded, masked := e.inspectTextSegment(sessionID, inputStr, role, cfg, &res.CanaryToken)
+							cleanedInput, codes, intruded, masked := e.inspectTextSegment(sessionID, inputStr, role, cfg, &res.CanaryToken, &res.StateFailure)
 							res.MaskedCount += masked
 							for _, c := range codes {
 								res.addCode(c, intruded)
@@ -348,7 +352,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 					// JG-01: Anthropic tool_result (content[].tool_result.content)
 					if partType == "tool_result" {
 						if resContentStr, ok := partMap["content"].(string); ok {
-							cleanedRes, codes, intruded, masked := e.inspectTextSegment(sessionID, resContentStr, role, cfg, &res.CanaryToken)
+							cleanedRes, codes, intruded, masked := e.inspectTextSegment(sessionID, resContentStr, role, cfg, &res.CanaryToken, &res.StateFailure)
 							res.MaskedCount += masked
 							for _, c := range codes {
 								res.addCode(c, intruded)
@@ -406,7 +410,7 @@ func (e *Engine) InspectJSONPayloadWithSession(body []byte, sessionID string, cf
 
 	// 3. Support single "prompt" field (Ollama /api/generate or completions endpoint)
 	if promptStr, ok := payload["prompt"].(string); ok {
-		cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, promptStr, "user", cfg, &res.CanaryToken)
+		cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, promptStr, "user", cfg, &res.CanaryToken, &res.StateFailure)
 		res.MaskedCount += masked
 		for _, c := range codes {
 			res.addCode(c, intruded)
@@ -469,7 +473,7 @@ func (e *Engine) inspectToolDefinitionsSlice(tools []any, sessionID string, cfg 
 					}
 					switch fval := fv.(type) {
 					case string:
-						cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, fval, "user", cfg, &res.CanaryToken)
+						cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, fval, "user", cfg, &res.CanaryToken, &res.StateFailure)
 						res.MaskedCount += masked
 						for _, c := range codes {
 							res.addCode(c, intruded)
@@ -499,7 +503,7 @@ func (e *Engine) inspectToolDefinitionsSlice(tools []any, sessionID string, cfg 
 
 			switch tval := tv.(type) {
 			case string:
-				cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, tval, "user", cfg, &res.CanaryToken)
+				cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, tval, "user", cfg, &res.CanaryToken, &res.StateFailure)
 				res.MaskedCount += masked
 				for _, c := range codes {
 					res.addCode(c, intruded)
@@ -580,7 +584,7 @@ func (e *Engine) inspectSchemaMapCtx(m map[string]any, ctx schemaWalkContext, se
 				switch tv := v.(type) {
 				case string:
 					// Schema primitive type keyword (e.g. "object", "string", "array") — skip only known JSON Schema types
-					cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, tv, "user", cfg, &res.CanaryToken)
+					cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, tv, "user", cfg, &res.CanaryToken, &res.StateFailure)
 					res.MaskedCount += masked
 					for _, c := range codes {
 						res.addCode(c, intruded)
@@ -608,7 +612,7 @@ func (e *Engine) inspectSchemaMapCtx(m map[string]any, ctx schemaWalkContext, se
 				// Data values/examples are arbitrary data contexts, not schema keyword maps
 				switch val := v.(type) {
 				case string:
-					cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken)
+					cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken, &res.StateFailure)
 					res.MaskedCount += masked
 					for _, c := range codes {
 						res.addCode(c, intruded)
@@ -639,7 +643,7 @@ func (e *Engine) inspectSchemaMapCtx(m map[string]any, ctx schemaWalkContext, se
 
 		switch val := v.(type) {
 		case string:
-			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken)
+			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken, &res.StateFailure)
 			res.MaskedCount += masked
 			for _, c := range codes {
 				res.addCode(c, intruded)
@@ -691,7 +695,7 @@ func (e *Engine) inspectSchemaSlice(s []any, sessionID string, cfg *config.Confi
 	for i, item := range s {
 		switch val := item.(type) {
 		case string:
-			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken)
+			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken, &res.StateFailure)
 			res.MaskedCount += masked
 			for _, c := range codes {
 				res.addCode(c, intruded)
@@ -713,6 +717,94 @@ func (e *Engine) inspectSchemaSlice(s []any, sessionID string, cfg *config.Confi
 		}
 	}
 	return modified
+}
+
+// InspectArbitraryDataWithSession recursively inspects an arbitrary JSON value (map, slice, or string)
+// for prompt injection, deobfuscation, PII/secrets, and domain policies without injecting LLM system canaries.
+func (e *Engine) InspectArbitraryDataWithSession(val any, skipTopKeys []string, sessionID string, cfg *config.Config) (any, InspectionResult, bool) {
+	if sessionID == "" {
+		sessionID = "default_session"
+	}
+	res := InspectionResult{
+		SessionID: sessionID,
+		Status:    "CLEAN",
+		Severity:  "NONE",
+	}
+	if val == nil || cfg == nil {
+		return val, res, false
+	}
+
+	isShadow := cfg.Core.Mode == "shadow"
+	modified := false
+
+	switch typed := val.(type) {
+	case map[string]any:
+		if e.inspectMapFieldsExcluding(typed, skipTopKeys, sessionID, cfg, &res, 1) {
+			modified = true
+		}
+		res.finalizeMode(cfg.Core.Mode)
+		return typed, res, modified
+	case []any:
+		if e.inspectArbitraryJSONSlice(typed, sessionID, cfg, &res, 1) {
+			modified = true
+		}
+		res.finalizeMode(cfg.Core.Mode)
+		return typed, res, modified
+	case string:
+		cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, typed, "user", cfg, &res.CanaryToken, &res.StateFailure)
+		res.MaskedCount += masked
+		for _, c := range codes {
+			res.addCode(c, intruded)
+		}
+		if len(cfg.Whitelist.AllowedDomains) > 0 {
+			domCleaned, domViolated := sanitizeDomainsInText(cleaned, cfg.Whitelist.AllowedDomains, isShadow)
+			if domViolated {
+				res.addCode("JG-CFG-103", false)
+				cleaned = domCleaned
+			}
+		}
+		res.finalizeMode(cfg.Core.Mode)
+		if !isShadow && cleaned != typed {
+			return cleaned, res, true
+		}
+		return typed, res, false
+	default:
+		return val, res, false
+	}
+}
+
+// InspectExternalResourceText inspects untrusted external MCP resource text under the "tool" role
+// (applying Deobfuscation, Prompt Injection shield, PII/Secret Vaulting, Domain checks, and Spotlighting).
+func (e *Engine) InspectExternalResourceText(text, sessionID string, cfg *config.Config) (string, InspectionResult, bool) {
+	if sessionID == "" {
+		sessionID = "default_session"
+	}
+	res := InspectionResult{
+		SessionID: sessionID,
+		Status:    "CLEAN",
+		Severity:  "NONE",
+	}
+	if text == "" || cfg == nil {
+		return text, res, false
+	}
+	isShadow := cfg.Core.Mode == "shadow"
+	cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, text, "tool", cfg, &res.CanaryToken, &res.StateFailure)
+	res.MaskedCount += masked
+	for _, c := range codes {
+		res.addCode(c, intruded)
+	}
+	if len(cfg.Whitelist.AllowedDomains) > 0 {
+		domCleaned, domViolated := sanitizeDomainsInText(cleaned, cfg.Whitelist.AllowedDomains, isShadow)
+		if domViolated {
+			res.addCode("JG-CFG-103", false)
+			cleaned = domCleaned
+		}
+	}
+	res.finalizeMode(cfg.Core.Mode)
+	if !isShadow && cleaned != text {
+		return cleaned, res, true
+	}
+	return text, res, false
 }
 
 func (e *Engine) inspectArbitraryJSONMap(m map[string]any, sessionID string, cfg *config.Config, res *InspectionResult, depth int) bool {
@@ -745,7 +837,7 @@ func (e *Engine) inspectMapFieldsExcluding(m map[string]any, skipKeys []string, 
 		}
 		switch val := v.(type) {
 		case string:
-			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken)
+			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken, &res.StateFailure)
 			res.MaskedCount += masked
 			for _, c := range codes {
 				res.addCode(c, intruded)
@@ -798,7 +890,7 @@ func (e *Engine) inspectArbitraryJSONSlice(s []any, sessionID string, cfg *confi
 	for i, item := range s {
 		switch val := item.(type) {
 		case string:
-			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken)
+			cleaned, codes, intruded, masked := e.inspectTextSegment(sessionID, val, "user", cfg, &res.CanaryToken, &res.StateFailure)
 			res.MaskedCount += masked
 			for _, c := range codes {
 				res.addCode(c, intruded)
@@ -829,7 +921,7 @@ func (e *Engine) inspectArbitraryJSONSlice(s []any, sessionID string, cfg *confi
 	return modified
 }
 
-func (e *Engine) inspectTextSegment(sessionID, text, role string, cfg *config.Config, canaryOut *string) (string, []string, bool, int) {
+func (e *Engine) inspectTextSegment(sessionID, text, role string, cfg *config.Config, canaryOut *string, stateFailOut *bool) (string, []string, bool, int) {
 	isShadow := cfg.Core.Mode == "shadow"
 	var codes []string
 	intruded := false
@@ -880,9 +972,12 @@ func (e *Engine) inspectTextSegment(sessionID, text, role string, cfg *config.Co
 		}
 	}
 
-	// 4. Reversible PII & Secrets Vault masking (bound to sessionID)
-	maskedText, piiCodes, maskedCount := e.vault.MaskTextWithSession(sessionID, workingText, cfg.Guards.PIIVault, isShadow)
+	// 4. Reversible PII & Secrets Vault masking (bound to sessionID; propagates mandatory L2 failures)
+	maskedText, piiCodes, maskedCount, storeErr := e.vault.MaskTextWithSessionChecked(sessionID, workingText, cfg.Guards.PIIVault, isShadow)
 	codes = append(codes, piiCodes...)
+	if storeErr != nil && stateFailOut != nil {
+		*stateFailOut = true
+	}
 	if !isShadow {
 		workingText = maskedText
 	}
@@ -922,6 +1017,14 @@ func (r *InspectionResult) addCode(code string, isIntrusion bool) {
 }
 
 func (r *InspectionResult) finalizeMode(mode string) {
+	if r.StateFailure && mode != "shadow" {
+		r.Status = "BLOCKED"
+		r.Blocked = true
+		if r.Severity == "" || r.Severity == "NONE" {
+			r.Severity = "CONFIG_WARNING"
+		}
+		return
+	}
 	if len(r.Codes) == 0 {
 		r.Status = "CLEAN"
 		r.Severity = "NONE"

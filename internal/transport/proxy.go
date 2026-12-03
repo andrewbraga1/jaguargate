@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -90,13 +91,21 @@ func NewGatewayServer(cfgMgr *config.Manager, logger *slog.Logger) (*GatewayServ
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			activeTarget := targetURL
+			var activeCfg *config.Config
 			if reqCfg, ok := pr.In.Context().Value(ctxConfigSnapKey{}).(*config.Config); ok && reqCfg != nil {
-				if parsed, uErr := url.Parse(reqCfg.Network.Egress.UpstreamURL); uErr == nil && parsed.Host != "" {
+				activeCfg = reqCfg
+			} else {
+				activeCfg = cfgMgr.Get()
+			}
+			if activeCfg != nil {
+				if parsed, uErr := url.Parse(activeCfg.Network.Egress.UpstreamURL); uErr == nil && parsed.Host != "" {
 					activeTarget = parsed
 				}
-			} else if latest := cfgMgr.Get(); latest != nil {
-				if parsed, uErr := url.Parse(latest.Network.Egress.UpstreamURL); uErr == nil && parsed.Host != "" {
-					activeTarget = parsed
+				// If an MCP route maps this path directly to an http(s) upstream URL, bind destination to it
+				if _, boundTarget := mcp.ResolveMCPTargetIdentities(pr.In.URL.Path, activeCfg); strings.HasPrefix(boundTarget, "http://") || strings.HasPrefix(boundTarget, "https://") {
+					if routeURL, rErr := url.Parse(boundTarget); rErr == nil && routeURL.Host != "" {
+						activeTarget = routeURL
+					}
 				}
 			}
 			pr.SetURL(activeTarget)
@@ -199,8 +208,17 @@ func NewGatewayServer(cfgMgr *config.Manager, logger *slog.Logger) (*GatewayServ
 						return nil
 					}
 					sessionID := inboundRes.SessionID
-					if activeCfg.Network.MCP.Enabled && mcp.IsJSONRPCPayload(rawResp) {
-						mcpRes := mcpInspector.InspectPayload(rawResp, sessionID, "", activeCfg)
+					reqPath := ""
+					if resp.Request != nil && resp.Request.URL != nil {
+						reqPath = resp.Request.URL.Path
+					}
+					if !isExplicitLLMEndpoint(reqPath) && activeCfg.Network.MCP.Enabled && mcp.IsJSONRPCPayload(rawResp) {
+						mcpRes := mcpInspector.InspectPayloadWithContext(rawResp, mcp.MCPRequestContext{
+							SessionID:       sessionID,
+							RoutePath:       reqPath,
+							FromHTTPGateway: true,
+							IsResponse:      true,
+						}, activeCfg)
 						for _, c := range mcpRes.Codes {
 							if !slices.Contains(inboundRes.Codes, c) {
 								inboundRes.Codes = append(inboundRes.Codes, c)
@@ -354,6 +372,14 @@ func (s *GatewayServer) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		inboundStart := time.Now()
 
+		if !isAllowedHTTPMethod(r.Method) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-JaguarGate-Status", "BLOCKED")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = w.Write([]byte(`{"error":{"message":"HTTP method not allowed by JaguarGate policy","code":"JG-CFG-104"}}`))
+			return
+		}
+
 		cfg := s.cfgMgr.Get()
 		maxBytes := cfg.Network.Ingress.HTTP.MaxPayloadMB * 1024 * 1024
 		if maxBytes > 0 && r.Body != nil {
@@ -362,7 +388,9 @@ func (s *GatewayServer) Handler() http.Handler {
 
 		var inboundLatencyUs int64
 
-		if r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut) {
+		var rawBody []byte
+		hasBody := false
+		if r.Body != nil && r.Body != http.NoBody {
 			buf := telemetry.AcquireBuffer()
 			_, readErr := buf.ReadFrom(r.Body)
 			_ = r.Body.Close()
@@ -376,9 +404,14 @@ func (s *GatewayServer) Handler() http.Handler {
 				return
 			}
 
-			rawBody := bytes.Clone(buf.Bytes())
+			if buf.Len() > 0 {
+				rawBody = bytes.Clone(buf.Bytes())
+				hasBody = true
+			}
 			telemetry.ReleaseBuffer(buf)
+		}
 
+		if hasBody || r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
 			// Optional Stage 5 Wasm / Custom Policy Sandbox Execution (with Fail-Open JG-EXT-601)
 			sbRes := s.sandbox.Execute(r.Context(), rawBody, cfg.Extensions.WasmPlugins)
 			rawBody = sbRes.ModifiedPayload
@@ -386,18 +419,28 @@ func (s *GatewayServer) Handler() http.Handler {
 			sessionID := extractSessionID(r)
 			var res guards.InspectionResult
 
-			// Route 1: Model Context Protocol (MCP JSON-RPC 2.0) Traffic
-			if cfg.Network.MCP.Enabled && mcp.IsJSONRPCPayload(rawBody) {
-				mcpSrv := r.Header.Get("X-MCP-Server")
-				mcpRes := s.mcpInspector.InspectPayload(rawBody, sessionID, mcpSrv, cfg)
+			// Route 1: Model Context Protocol (MCP JSON-RPC 2.0) Traffic — only on non-LLM routes with validated envelope
+			if !isExplicitLLMEndpoint(r.URL.Path) && cfg.Network.MCP.Enabled && mcp.IsJSONRPCPayload(rawBody) {
+				mcpRes := s.mcpInspector.InspectPayloadWithContext(rawBody, mcp.MCPRequestContext{
+					SessionID:          sessionID,
+					RoutePath:          r.URL.Path,
+					ClientHeaderServer: r.Header.Get("X-MCP-Server"),
+					FromHTTPGateway:    true,
+				}, cfg)
+				blocked := mcpRes.Blocked || ((mcpRes.ServerDenied || mcpRes.StateFailure) && cfg.Core.Mode != "shadow")
+				status := mcpRes.Status
+				if blocked {
+					status = "BLOCKED"
+				}
 				res = guards.InspectionResult{
 					ModifiedBody: mcpRes.ModifiedBody,
 					SessionID:    sessionID,
-					Status:       mcpRes.Status,
+					Status:       status,
 					Severity:     mcpRes.Severity,
 					Codes:        mcpRes.Codes,
 					PrunedTools:  mcpRes.PrunedCount,
-					Blocked:      mcpRes.Blocked,
+					StateFailure: mcpRes.StateFailure,
+					Blocked:      blocked,
 				}
 			} else {
 				// Route 2: Standard LLM Chat / Agent Completions Traffic
@@ -467,7 +510,9 @@ func (s *GatewayServer) Handler() http.Handler {
 				}
 				w.Header().Set("Content-Type", "application/json")
 				statusCode := http.StatusForbidden
-				if slices.Contains(res.Codes, "JG-CFG-202") && res.Severity == "CONFIG_WARNING" {
+				if res.StateFailure {
+					statusCode = http.StatusServiceUnavailable
+				} else if slices.Contains(res.Codes, "JG-CFG-202") && res.Severity == "CONFIG_WARNING" {
 					statusCode = http.StatusTooManyRequests
 				}
 				w.WriteHeader(statusCode)
@@ -480,6 +525,7 @@ func (s *GatewayServer) Handler() http.Handler {
 			r.Header.Set("Content-Length", strconv.Itoa(len(res.ModifiedBody)))
 			r = r.WithContext(context.WithValue(r.Context(), ctxInspectionKey{}, res))
 		} else {
+			r.Body = http.NoBody
 			inboundLatencyUs = max(1, time.Since(inboundStart).Microseconds())
 		}
 
@@ -714,6 +760,37 @@ func probeUpstream(egress config.EgressConfig) bool {
 	return true
 }
 
+func isAllowedHTTPMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions,
+		http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func isExplicitLLMEndpoint(path string) bool {
+	clean := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(path), "/"))
+	switch clean {
+	case "/v1/chat/completions",
+		"/chat/completions",
+		"/v1/completions",
+		"/completions",
+		"/v1/messages",
+		"/messages",
+		"/api/chat",
+		"/api/generate",
+		"/v1/embeddings",
+		"/embeddings",
+		"/v1/responses",
+		"/responses":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractSessionID(r *http.Request) string {
 	if r == nil {
 		return "default_session"
@@ -750,7 +827,7 @@ func (s *GatewayServer) buildRPCHandler(baseHandler http.Handler, grpcCfg config
 			}
 
 			expectedToken := strings.TrimSpace(grpcCfg.AuthToken)
-			if expectedToken != "" && token != expectedToken {
+			if expectedToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(expectedToken)) != 1 {
 				if isGRPC {
 					// Comply with standard gRPC over HTTP/2 status framing
 					w.Header().Set("Content-Type", "application/grpc")

@@ -720,6 +720,22 @@ func (e *Engine) SanitizeOutputJSON(body []byte, inboundRes InspectionResult, cf
 		}
 	}
 
+	// Support JSON-RPC 2.0 ("result" / "error") output PII restoration & Active Secret DLP
+	if ver, ok := payload["jsonrpc"].(string); ok && ver == "2.0" {
+		if rawRes, hasRes := payload["result"]; hasRes && rawRes != nil {
+			if cleanedRes, mut := e.sanitizeOutputJSONValue(rawRes, sessionID, inboundRes.CanaryToken, cfg, &out, 1); mut && !isShadow {
+				payload["result"] = cleanedRes
+				modified = true
+			}
+		}
+		if rawErr, hasErr := payload["error"]; hasErr && rawErr != nil {
+			if cleanedErr, mut := e.sanitizeOutputJSONValue(rawErr, sessionID, inboundRes.CanaryToken, cfg, &out, 1); mut && !isShadow {
+				payload["error"] = cleanedErr
+				modified = true
+			}
+		}
+	}
+
 	out.finalizeOutputMode(cfg.Core.Mode)
 
 	if cfg.Telemetry.WarningFlags.IncludeBodyTelemetry && len(out.Codes) > 0 {

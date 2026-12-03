@@ -10,9 +10,27 @@ network:
       listen_addr: "127.0.0.1:4010"
   egress:
     upstream_url: "http://127.0.0.1:4020"
+  mcp:
+    enabled: true
+    trust_client_server_header: false
+    routes:
+      "/mcp/rpc": "mcp-audit-kb"
+      "/mcp/denied": "mcp-rogue"
+
+guards:
+  pii_vault:
+    enabled: true
+    restore_on_output: true
+    restore_secrets: false
+    custom_patterns:
+      - name: "CORP_SECRET"
+        regex: 'CORP_SECRET_[0-9]+'
+        is_secret: true
 
 whitelist:
   enforce_tool_whitelist: true
+  allowed_mcp_servers:
+    - "mcp-audit-kb"
   allowed_tools:
     - "lookup_customer"
     - "send_audit"

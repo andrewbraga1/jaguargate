@@ -107,6 +107,11 @@ func (s *SSEInspector) SetOnComplete(fn StreamCompleteFunc) {
 	s.onComplete = fn
 }
 
+// TrackerCount returns the active number of per-stream tool-call trackers (bounded by maxTrackersPerStream).
+func (s *SSEInspector) TrackerCount() int {
+	return len(s.toolTrackers)
+}
+
 // Read implements io.Reader, processing complete SSE lines and flushing sanitized tokens immediately.
 func (s *SSEInspector) Read(p []byte) (int, error) {
 	for s.outBuf.Len() == 0 {
@@ -400,14 +405,26 @@ func (s *SSEInspector) handleSSELine(line string) {
 		}
 	}
 
-	// 2b. Anthropic SSE format: content_block_start with tool_use (JG-03)
+	// 2b. Anthropic SSE format: content_block_start (text & tool_use, JG-03)
 	if typeStr, _ := eventObj["type"].(string); typeStr == "content_block_start" {
 		idx := 0
 		if fIdx, ok := eventObj["index"].(float64); ok {
 			idx = int(fIdx)
 		}
 		if cbMap, ok := eventObj["content_block"].(map[string]any); ok {
-			if cbType, _ := cbMap["type"].(string); cbType == "tool_use" {
+			cbType, _ := cbMap["type"].(string)
+			if cbTxt, ok := cbMap["text"].(string); ok && cbTxt != "" {
+				safeText, shouldEmit := s.inspectStreamFragment(cbTxt)
+				if s.halted {
+					return
+				}
+				if !isShadow && (!shouldEmit || safeText != cbTxt) {
+					cbMap["text"] = safeText
+					eventObj["content_block"] = cbMap
+					modified = true
+				}
+			}
+			if cbType == "tool_use" {
 				toolName, _ := cbMap["name"].(string)
 				tracker := &streamToolCallTracker{toolName: toolName}
 				if s.cfg.Whitelist.EnforceToolWhitelist && !guards.IsToolAllowed(toolName, s.cfg.Whitelist.AllowedTools) {
@@ -431,11 +448,33 @@ func (s *SSEInspector) handleSSELine(line string) {
 					s.pendingEventLine = ""
 					return
 				}
+
+				// Inspect pre-populated initial tool_use input if non-empty
+				if rawInput, hasInput := cbMap["input"]; hasInput && rawInput != nil {
+					wrapped := []any{map[string]any{"function": map[string]any{"arguments": rawInput}}}
+					sanTools, dlpCodes, leaked, dlpMut := guards.SanitizeOutputToolCallsSlice(wrapped, s.sessionID, s.canaryToken, s.cfg, s.vault)
+					for _, c := range dlpCodes {
+						s.recordCode(c)
+					}
+					if leaked {
+						s.haltOnCanaryLeak()
+						return
+					}
+					if dlpMut && !isShadow && len(sanTools) == 1 {
+						if tMap, ok := sanTools[0].(map[string]any); ok {
+							if fnMap, ok := tMap["function"].(map[string]any); ok {
+								cbMap["input"] = fnMap["arguments"]
+								eventObj["content_block"] = cbMap
+								modified = true
+							}
+						}
+					}
+				}
 			}
 		}
 	}
 
-	// 2c. Anthropic SSE format: content_block_delta with input_json_delta (JG-03)
+	// 2c. Anthropic SSE format: content_block_delta with input_json_delta (JG-03 & GLOBAL-06)
 	if typeStr, _ := eventObj["type"].(string); typeStr == "content_block_delta" {
 		idx := 0
 		if fIdx, ok := eventObj["index"].(float64); ok {
@@ -444,8 +483,18 @@ func (s *SSEInspector) handleSSELine(line string) {
 		if deltaMap, ok := eventObj["delta"].(map[string]any); ok {
 			if deltaType, _ := deltaMap["type"].(string); deltaType == "input_json_delta" {
 				tracker, exists := s.toolTrackers[idx]
-				if !exists && len(s.toolTrackers) >= maxTrackersPerStream && !isShadow {
-					s.pendingEventLine = ""
+				if !exists && len(s.toolTrackers) >= maxTrackersPerStream {
+					// Enforce per-stream tracker ceiling regardless of mode (including shadow)
+					s.recordCode("JG-CFG-202")
+					if !isShadow {
+						s.pendingEventLine = ""
+						return
+					}
+					if s.pendingEventLine != "" {
+						s.outBuf.WriteString(s.pendingEventLine)
+						s.pendingEventLine = ""
+					}
+					s.outBuf.WriteString(line)
 					return
 				}
 				if exists && tracker.isPruned && !isShadow {

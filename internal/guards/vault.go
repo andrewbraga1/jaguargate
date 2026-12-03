@@ -74,12 +74,13 @@ type vaultEntry struct {
 }
 
 // vaultEnvelope is the structured payload persisted in the L2 ExternalKV (Redis)
-// so that secret classification and entity metadata survive restarts and failovers.
+// so that secret classification, entity metadata, and absolute expiration survive restarts and failovers.
 type vaultEnvelope struct {
-	SessionID     string `json:"s"`
-	OriginalValue string `json:"v"`
-	IsSecret      bool   `json:"sec"`
-	EntityType    string `json:"t,omitempty"`
+	SessionID         string `json:"s"`
+	OriginalValue     string `json:"v"`
+	IsSecret          bool   `json:"sec"`
+	EntityType        string `json:"t,omitempty"`
+	ExpiresAtUnixNano int64  `json:"exp,omitempty"`
 }
 
 // PIIVault provides a concurrency-safe, reversible masking store with optional L2 Redis backing.
@@ -87,13 +88,36 @@ type PIIVault struct {
 	mu       sync.RWMutex
 	entries  map[string]vaultEntry
 	extStore ExternalKV
+	nowFunc  func() time.Time
 }
 
 // NewPIIVault creates an initialized local PII masking vault.
 func NewPIIVault() *PIIVault {
 	return &PIIVault{
 		entries: make(map[string]vaultEntry, 256),
+		nowFunc: time.Now,
 	}
+}
+
+// SetClock injects a custom clock function for deterministic TTL boundary testing.
+func (v *PIIVault) SetClock(fn func() time.Time) {
+	v.mu.Lock()
+	if fn == nil {
+		v.nowFunc = time.Now
+	} else {
+		v.nowFunc = fn
+	}
+	v.mu.Unlock()
+}
+
+func (v *PIIVault) now() time.Time {
+	v.mu.RLock()
+	fn := v.nowFunc
+	v.mu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
 }
 
 // SetExternalStore attaches an optional Stage 4 HybridStore (L1/L2 Redis with AES-GCM).
@@ -110,8 +134,15 @@ func (v *PIIVault) MaskText(input string, cfg config.PIIVaultConfig, redactOnly 
 
 // MaskTextWithSession replaces configured PII and secret entities with 128-bit session-bound tokens.
 func (v *PIIVault) MaskTextWithSession(sessionID, input string, cfg config.PIIVaultConfig, redactOnly bool) (string, []string, int) {
+	out, codes, count, _ := v.MaskTextWithSessionChecked(sessionID, input, cfg, redactOnly)
+	return out, codes, count
+}
+
+// MaskTextWithSessionChecked replaces configured PII and secret entities with 128-bit session-bound tokens,
+// returning a non-nil error if mandatory L2 external state persistence fails (fail_open_to_local_memory=false).
+func (v *PIIVault) MaskTextWithSessionChecked(sessionID, input string, cfg config.PIIVaultConfig, redactOnly bool) (string, []string, int, error) {
 	if !cfg.Enabled || input == "" {
-		return input, nil, 0
+		return input, nil, 0, nil
 	}
 	if sessionID == "" {
 		sessionID = "default_session"
@@ -127,9 +158,10 @@ func (v *PIIVault) MaskTextWithSession(sessionID, input string, cfg config.PIIVa
 	hasPII := false
 	hasSecret := false
 	var extraCodes []string
+	var persistErr error
 
 	replaceEntity := func(re *regexp.Regexp, label string, isSecret bool, validator func(string) bool) {
-		out = re.ReplaceAllStringFunc(out, func(match string) string {
+		out = replaceOutsideVaultTokens(out, re, func(match string) string {
 			if validator != nil && !validator(match) {
 				return match
 			}
@@ -142,9 +174,18 @@ func (v *PIIVault) MaskTextWithSession(sessionID, input string, cfg config.PIIVa
 			if redactOnly {
 				return match
 			}
-			token, warnCode := v.storeValue(sessionID, label, match, isSecret, ttl)
+			token, warnCode, err := v.storeValue(sessionID, label, match, isSecret, ttl)
 			if warnCode != "" && !slices.Contains(extraCodes, warnCode) {
 				extraCodes = append(extraCodes, warnCode)
+			}
+			if err != nil {
+				if persistErr == nil {
+					persistErr = err
+				}
+				if !slices.Contains(extraCodes, "JG-EXT-602") {
+					extraCodes = append(extraCodes, "JG-EXT-602")
+				}
+				return "[JG-VAULT-STORE-UNAVAILABLE]"
 			}
 			return token
 		})
@@ -188,7 +229,7 @@ func (v *PIIVault) MaskTextWithSession(sessionID, input string, cfg config.PIIVa
 	}
 	codes = append(codes, extraCodes...)
 
-	return out, codes, maskedCount
+	return out, codes, maskedCount, persistErr
 }
 
 // RestoreText replaces any active non-secret PII tokens in the model output belonging to the default session.
@@ -231,14 +272,17 @@ func (v *PIIVault) restoreInternal(sessionID, output string, restoreSecrets, jso
 		}
 		return val
 	}
-	now := time.Now()
+	now := v.now()
 	return reVaultToken.ReplaceAllStringFunc(output, func(token string) string {
 		v.mu.RLock()
 		entry, exists := v.entries[token]
 		ext := v.extStore
 		v.mu.RUnlock()
 
-		if exists && now.Before(entry.expiresAt) {
+		if exists {
+			if !now.Before(entry.expiresAt) {
+				return token
+			}
 			if entry.sessionID != sessionID {
 				return token
 			}
@@ -251,6 +295,9 @@ func (v *PIIVault) restoreInternal(sessionID, output string, restoreSecrets, jso
 		if ext != nil {
 			if val, _, err := ext.Get(token); err == nil && val != "" {
 				if env, ok := decodeVaultEnvelope(token, val); ok {
+					if env.ExpiresAtUnixNano > 0 && !now.Before(time.Unix(0, env.ExpiresAtUnixNano)) {
+						return token
+					}
 					if env.SessionID != sessionID {
 						return token
 					}
@@ -265,8 +312,12 @@ func (v *PIIVault) restoreInternal(sessionID, output string, restoreSecrets, jso
 	})
 }
 
-func (v *PIIVault) storeValue(sessionID, label, rawValue string, isSecret bool, ttl time.Duration) (string, string) {
-	v.mu.Lock()
+func (v *PIIVault) storeValue(sessionID, label, rawValue string, isSecret bool, ttl time.Duration) (string, string, error) {
+	now := v.now()
+	expiresAt := now.Add(ttl)
+
+	v.mu.RLock()
+	ext := v.extStore
 	var token string
 	for range 8 {
 		var randBytes [16]byte
@@ -277,11 +328,34 @@ func (v *PIIVault) storeValue(sessionID, label, rawValue string, isSecret bool, 
 			break
 		}
 	}
+	v.mu.RUnlock()
 
-	now := time.Now()
+	warnCode := ""
+	if ext != nil {
+		env := vaultEnvelope{
+			SessionID:         sessionID,
+			OriginalValue:     rawValue,
+			IsSecret:          isSecret,
+			EntityType:        label,
+			ExpiresAtUnixNano: expiresAt.UnixNano(),
+		}
+		envBytes, err := json.Marshal(env)
+		if err != nil {
+			return "", "JG-EXT-602", err
+		}
+		var storeErr error
+		warnCode, storeErr = ext.Set(token, string(envBytes), ttl)
+		if storeErr != nil {
+			// Mandatory L2 persistence failed (fail_open_to_local_memory=false):
+			// do NOT retain local-only vault state; propagate failure to caller.
+			return "", warnCode, storeErr
+		}
+	}
+
+	v.mu.Lock()
 	if len(v.entries) >= 4096 {
 		for k, e := range v.entries {
-			if now.After(e.expiresAt) {
+			if !now.Before(e.expiresAt) {
 				delete(v.entries, k)
 			}
 		}
@@ -305,25 +379,11 @@ func (v *PIIVault) storeValue(sessionID, label, rawValue string, isSecret bool, 
 		originalValue: rawValue,
 		entityType:    label,
 		isSecret:      isSecret,
-		expiresAt:     now.Add(ttl),
+		expiresAt:     expiresAt,
 	}
-	ext := v.extStore
 	v.mu.Unlock()
 
-	warnCode := ""
-	if ext != nil {
-		env := vaultEnvelope{
-			SessionID:     sessionID,
-			OriginalValue: rawValue,
-			IsSecret:      isSecret,
-			EntityType:    label,
-		}
-		if envBytes, err := json.Marshal(env); err == nil {
-			warnCode, _ = ext.Set(token, string(envBytes), ttl)
-		}
-	}
-
-	return token, warnCode
+	return token, warnCode, nil
 }
 
 func decodeVaultEnvelope(token, stored string) (vaultEnvelope, bool) {
@@ -452,12 +512,16 @@ func RedactSecretsInText(text string, cfg config.PIIVaultConfig, replacement str
 	found := false
 
 	apply := func(re *regexp.Regexp) {
-		if re != nil && re.MatchString(out) {
+		if re == nil {
+			return
+		}
+		out = replaceOutsideVaultTokens(out, re, func(match string) string {
 			found = true
 			if replacement != "" {
-				out = re.ReplaceAllString(out, replacement)
+				return replacement
 			}
-		}
+			return match
+		})
 	}
 
 	// Apply all active secret detectors from the unified declarative catalog
@@ -478,6 +542,36 @@ func RedactSecretsInText(text string, cfg config.PIIVaultConfig, replacement str
 	}
 
 	return out, found
+}
+
+// replaceOutsideVaultTokens executes re.ReplaceAllStringFunc exclusively on text spans outside
+// already-generated <JG_PII_...> placeholders so unanchored or numeric custom patterns never
+// match or corrupt JaguarGate's own vault tokens.
+func replaceOutsideVaultTokens(s string, re *regexp.Regexp, fn func(string) string) string {
+	if re == nil || s == "" {
+		return s
+	}
+	if !strings.Contains(s, "\x3cJG_PII_") {
+		return re.ReplaceAllStringFunc(s, fn)
+	}
+	tokSpans := reVaultToken.FindAllStringIndex(s, -1)
+	if len(tokSpans) == 0 {
+		return re.ReplaceAllStringFunc(s, fn)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	last := 0
+	for _, sp := range tokSpans {
+		if sp[0] > last {
+			b.WriteString(re.ReplaceAllStringFunc(s[last:sp[0]], fn))
+		}
+		b.WriteString(s[sp[0]:sp[1]])
+		last = sp[1]
+	}
+	if last < len(s) {
+		b.WriteString(re.ReplaceAllStringFunc(s[last:], fn))
+	}
+	return b.String()
 }
 
 // PEMStreamState maintains stateful PEM block suppression across arbitrarily many SSE/NDJSON chunks,

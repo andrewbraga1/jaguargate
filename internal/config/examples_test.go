@@ -14,7 +14,20 @@ func TestRepositoryExamplesAreValid(t *testing.T) {
 		t.Fatalf("expected at least 3 YAML example files in examples/, found %d", len(files))
 	}
 
-	files = append(files, "../../jaguargate.yaml")
+	pilotFiles, err := filepath.Glob("../../examples/pilot/*.yaml")
+	if err != nil {
+		t.Fatalf("glob pilot examples: %v", err)
+	}
+	if len(pilotFiles) < 3 {
+		t.Fatalf("expected at least 3 pilot YAML files in examples/pilot/, found %d", len(pilotFiles))
+	}
+	files = append(files, pilotFiles...)
+	files = append(files,
+		"../../jaguargate.yaml",
+		"../../configs/jaguargate.yaml",
+		"../../configs/jaguargate.json",
+		"../../docs/security/jaguargate-audit-pack/reproduce/jaguargate.audit.yaml",
+	)
 
 	for _, file := range files {
 		t.Run(filepath.Base(file), func(t *testing.T) {

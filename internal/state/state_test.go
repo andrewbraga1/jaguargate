@@ -1,6 +1,14 @@
 package state
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,6 +114,228 @@ func TestHybridStoreMultiInstanceAndValidation(t *testing.T) {
 	})
 	if _, err := inst3.Decrypt(cipherText); err == nil {
 		t.Fatal("expected inst3 with different key to fail decryption")
+	}
+}
+
+type mockRedisEntry struct {
+	val       string
+	expiresAt time.Time
+}
+
+// mockRESPServer is a deterministic, controllable-clock RESP server for testing L2 Redis interactions.
+type mockRESPServer struct {
+	ln      net.Listener
+	mu      sync.Mutex
+	now     time.Time
+	entries map[string]mockRedisEntry
+}
+
+func startMockRESPServer(t *testing.T, initialNow time.Time) *mockRESPServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock RESP: %v", err)
+	}
+	srv := &mockRESPServer{
+		ln:      ln,
+		now:     initialNow,
+		entries: make(map[string]mockRedisEntry),
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go srv.handleConn(conn)
+		}
+	}()
+	return srv
+}
+
+func (m *mockRESPServer) Addr() string {
+	return m.ln.Addr().String()
+}
+
+func (m *mockRESPServer) Advance(d time.Duration) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.now = m.now.Add(d)
+	return m.now
+}
+
+func (m *mockRESPServer) Now() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.now
+}
+
+func (m *mockRESPServer) handleConn(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	r := bufio.NewReader(conn)
+	for {
+		args, err := readRESPArray(r)
+		if err != nil {
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		cmd := strings.ToUpper(args[0])
+		m.mu.Lock()
+		now := m.now
+		switch cmd {
+		case "AUTH":
+			_, _ = io.WriteString(conn, "+OK\r\n")
+		case "PSETEX":
+			if len(args) == 4 {
+				ms, _ := strconv.ParseInt(args[2], 10, 64)
+				m.entries[args[1]] = mockRedisEntry{
+					val:       args[3],
+					expiresAt: now.Add(time.Duration(ms) * time.Millisecond),
+				}
+				_, _ = io.WriteString(conn, "+OK\r\n")
+			} else {
+				_, _ = io.WriteString(conn, "-ERR wrong arity\r\n")
+			}
+		case "SETEX":
+			if len(args) == 4 {
+				sec, _ := strconv.ParseInt(args[2], 10, 64)
+				m.entries[args[1]] = mockRedisEntry{
+					val:       args[3],
+					expiresAt: now.Add(time.Duration(sec) * time.Second),
+				}
+				_, _ = io.WriteString(conn, "+OK\r\n")
+			} else {
+				_, _ = io.WriteString(conn, "-ERR wrong arity\r\n")
+			}
+		case "GET":
+			entry, ok := m.entries[args[1]]
+			if !ok || !now.Before(entry.expiresAt) {
+				delete(m.entries, args[1])
+				_, _ = io.WriteString(conn, "$-1\r\n")
+			} else {
+				_, _ = fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(entry.val), entry.val)
+			}
+		case "PTTL":
+			entry, ok := m.entries[args[1]]
+			if !ok || !now.Before(entry.expiresAt) {
+				delete(m.entries, args[1])
+				_, _ = io.WriteString(conn, ":-2\r\n")
+			} else {
+				remMs := max(int64(1), entry.expiresAt.Sub(now).Milliseconds())
+				_, _ = fmt.Fprintf(conn, ":%d\r\n", remMs)
+			}
+		default:
+			_, _ = io.WriteString(conn, "-ERR unknown command\r\n")
+		}
+		m.mu.Unlock()
+	}
+}
+
+func readRESPArray(r *bufio.Reader) ([]string, error) {
+	hdr, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	hdr = strings.TrimSpace(hdr)
+	if len(hdr) < 2 || hdr[0] != '*' {
+		return nil, errors.New("expected RESP array")
+	}
+	n, err := strconv.Atoi(hdr[1:])
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, n)
+	for range n {
+		lenLine, lErr := r.ReadString('\n')
+		if lErr != nil {
+			return nil, lErr
+		}
+		lenLine = strings.TrimSpace(lenLine)
+		sz, aErr := strconv.Atoi(lenLine[1:])
+		if aErr != nil {
+			return nil, aErr
+		}
+		buf := make([]byte, sz+2)
+		if _, rErr := io.ReadFull(r, buf); rErr != nil {
+			return nil, rErr
+		}
+		out = append(out, string(buf[:sz]))
+	}
+	return out, nil
+}
+
+func TestGLOBAL04_HybridStoreFailClosedNeverPopulatesL1WhenRedisDown(t *testing.T) {
+	t.Setenv("JG_FAILCLOSED_KEY", "enterprise-shared-key-256-bit-material")
+
+	store, err := NewHybridStore(config.StateStoreConfig{
+		Driver:                "redis",
+		RedisURL:              "redis://127.0.0.1:6398/0",
+		AESGCMKeyEnv:          "JG_FAILCLOSED_KEY",
+		FailOpenToLocalMemory: false,
+	})
+	if err != nil {
+		t.Fatalf("NewHybridStore failed: %v", err)
+	}
+
+	warnCode, setErr := store.Set("tok_strict_1", "52998224725", 30*time.Second)
+	if setErr == nil {
+		t.Fatalf("expected Fail-Closed Set to return error when Redis is unreachable")
+	}
+	if warnCode != "JG-EXT-602" {
+		t.Fatalf("expected code JG-EXT-602, got %q", warnCode)
+	}
+	if _, existsInL1 := store.getL1("tok_strict_1"); existsInL1 {
+		t.Fatalf("SECURITY FAILURE (GLOBAL-04): L1 cache was populated despite FailOpenToLocalMemory=false and failed Redis write!")
+	}
+}
+
+func TestGLOBAL05_TwoReplicaRedisL1CacheNeverExtendsTTL(t *testing.T) {
+	t.Setenv("JG_REPLICA_KEY", "cluster-wide-aes-256-gcm-secret-material")
+	t0 := time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC)
+	redisMock := startMockRESPServer(t, t0)
+
+	cfg := config.StateStoreConfig{
+		Driver:                "redis",
+		RedisURL:              "redis://" + redisMock.Addr(),
+		AESGCMKeyEnv:          "JG_REPLICA_KEY",
+		FailOpenToLocalMemory: false,
+	}
+
+	replicaA, err := NewHybridStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replicaB, err := NewHybridStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replicaA.SetClock(redisMock.Now)
+	replicaB.SetClock(redisMock.Now)
+
+	// 1. Replica A stores a short-lived token (TTL = 2s -> expires at t0 + 2000ms)
+	if _, err := replicaA.Set("tok_short_ttl", "52998224725", 2*time.Second); err != nil {
+		t.Fatalf("replicaA.Set failed: %v", err)
+	}
+
+	// 2. Advance to t0 + 1800ms (200ms remaining in Redis). Replica B reads it, warming B's L1 cache.
+	redisMock.Advance(1800 * time.Millisecond)
+	gotNearExpiry, _, err := replicaB.Get("tok_short_ttl")
+	if err != nil || gotNearExpiry != "52998224725" {
+		t.Fatalf("expected replicaB to read valid token 200ms before expiry, got val=%q err=%v", gotNearExpiry, err)
+	}
+
+	// 3. Advance +300ms to t0 + 2100ms (100ms AFTER original 2s TTL expired; previously B's 60s L1 cache kept it alive!)
+	redisMock.Advance(300 * time.Millisecond)
+
+	if valA, _, errA := replicaA.Get("tok_short_ttl"); !errors.Is(errA, ErrKeyNotFound) || valA != "" {
+		t.Fatalf("SECURITY FAILURE (GLOBAL-05): replicaA returned expired token: val=%q err=%v", valA, errA)
+	}
+	if valB, _, errB := replicaB.Get("tok_short_ttl"); !errors.Is(errB, ErrKeyNotFound) || valB != "" {
+		t.Fatalf("SECURITY FAILURE (GLOBAL-05): replicaB L1 cache extended Redis token lifetime past original TTL: val=%q err=%v", valB, errB)
 	}
 }
 

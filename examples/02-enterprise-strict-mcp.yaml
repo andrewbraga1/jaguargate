@@ -18,7 +18,7 @@ network:
   ingress:
     http:
       enabled: true
-      listen_addr: "0.0.0.0:4010"
+      listen_addr: "127.0.0.1:4010"
       read_timeout_ms: 30000
       write_timeout_ms: 120000
       max_payload_mb: 10
@@ -29,35 +29,41 @@ network:
     idle_conn_timeout_sec: 90
   mcp:
     enabled: true
-    inspect_jsonrpc: true
+    transport: "http_sse"
+    server_id: "mcp-corporate-kb"
+    trust_client_server_header: false
     sanitize_external_resources: true
+    max_rpc_batch_size: 20
 
 guards:
   prompt_injection:
     enabled: true
-    action: "block"
   spotlighting:
     enabled: true
-    delimiter_prefix: "JG_UNTRUSTED_DATA"
+    dynamic_tag_prefix: "JG_UNTRUSTED_DATA"
   canary_tokens:
     enabled: true
+    auto_inject_system_prompt: true
     truncate_stream_on_leak: true
   pii_vault:
     enabled: true
     restore_on_output: true
+    restore_secrets: false
     ttl_seconds: 300
     entities:
       cpf: true
       cnpj: true
       credit_card: true
+      phone: true
       email: true
-      secrets_and_keys: true
+      aws_keys: true
+      api_secrets: true
+      jwt_tokens: true
   multimodal:
-    enabled: true
-    strip_exif_and_metadata: true
+    bypass_regex_on_media: true
+    strip_exif_xmp_metadata: true
     verify_magic_bytes: true
   output_sanitizer:
-    enabled: true
     block_untrusted_markdown_images: true
     strip_executable_scripts: true
     sliding_window_runes: 64
@@ -73,9 +79,8 @@ whitelist:
     - "*.trusted-partner.com.br"
   allowed_mcp_servers:
     - "mcp-corporate-kb"
-    - "mcp-ReadOnly-sql"
+    - "mcp-readonly-sql"
   circuit_breaker:
-    enabled: true
     max_identical_tool_calls: 3
     window_seconds: 60
     max_tokens_per_session: 50000
@@ -85,6 +90,7 @@ telemetry:
     level: "warn"
     format: "json"
     zero_trust_prompts: true
+    zero_trust_redaction: true
   warning_flags:
     emit_http_headers: true
     emit_http_trailers_on_stream: true
@@ -92,18 +98,17 @@ telemetry:
     include_body_telemetry: false
   opentelemetry:
     enabled: true
-    prometheus_listen: "0.0.0.0:9091"
+    prometheus_listen: "127.0.0.1:9091"
   webhooks:
     enabled: false
-    endpoint_url: "https://siem.internal.corp/v1/jaguargate-alerts"
-    hmac_secret: "replace-with-production-hmac-sha256-secret"
-    timeout_ms: 2000
+    url: "https://siem.internal.corp/v1/jaguargate-alerts"
+    secret_hmac: "${JAGUARGATE_WEBHOOK_HMAC_SECRET}"
+    trigger_on:
+      - "INTRUSION_ALERT"
 
 extensions:
   state_store:
     driver: "redis"
-    redis_url: "127.0.0.1:6379"
-    # 32-byte (64 hex chars) AES-256-GCM key for encrypting PII mappings at rest in Redis
-    aes_gcm_key_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    fail_open_to_local_memory: true
-    key_prefix: "jgate:prod:"
+    redis_url: "redis://127.0.0.1:6379/0"
+    aes_gcm_key_env: "JAGUARGATE_AES_KEY"
+    fail_open_to_local_memory: false

@@ -31,7 +31,6 @@ network:
 guards:
   prompt_injection:
     enabled: true
-    action: "neutralize"
   deobfuscation:
     enabled: true
     strip_invisible_unicode: true
@@ -41,18 +40,21 @@ guards:
   pii_vault:
     enabled: true
     restore_on_output: true
+    restore_secrets: false
     ttl_seconds: 600
     entities:
       cpf: true
       cnpj: true               # Supports legacy numeric & 2026+ Alphanumeric CNPJ
       credit_card: true
+      phone: true
       email: true
-      secrets_and_keys: true   # Redacts AKIA*, sk-*, ghp_*, xoxb-*, Bearer JWT
+      aws_keys: true           # Redacts AKIA* / ASIA*
+      api_secrets: true        # Redacts sk-*, ghp_*, xoxb-*, PEM private keys
+      jwt_tokens: true         # Redacts three-part JWS/JWT tokens
 
 whitelist:
   # Circuit Breaker stops runaway coding agents repeating the exact same failed tool call
   circuit_breaker:
-    enabled: true
     max_identical_tool_calls: 3
     window_seconds: 120
     max_tokens_per_session: 100000

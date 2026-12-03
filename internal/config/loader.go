@@ -2,7 +2,9 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -57,12 +59,29 @@ func LoadFromFile(filePath string) (*Config, error) {
 	ext := strings.ToLower(filepath.Ext(cleanPath))
 	switch ext {
 	case ".json":
-		if err := json.Unmarshal([]byte(expanded), &cfg); err != nil {
+		dec := json.NewDecoder(strings.NewReader(expanded))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&cfg); err != nil {
 			return nil, fmt.Errorf("parse JSON config: %w", err)
 		}
+		var trailing any
+		if tailErr := dec.Decode(&trailing); !errors.Is(tailErr, io.EOF) {
+			return nil, errors.New("parse JSON config: unexpected trailing data after root JSON object")
+		}
 	case ".yaml", ".yml":
-		if err := yaml.Unmarshal([]byte(expanded), &cfg); err != nil {
+		dec := yaml.NewDecoder(strings.NewReader(expanded))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, errors.New("parse YAML config: configuration file is empty")
+			}
 			return nil, fmt.Errorf("parse YAML config: %w", err)
+		}
+		var trailing any
+		if tailErr := dec.Decode(&trailing); tailErr == nil {
+			return nil, errors.New("parse YAML config: multiple YAML documents are not supported")
+		} else if !errors.Is(tailErr, io.EOF) {
+			return nil, fmt.Errorf("parse YAML config: %w", tailErr)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported config extension '%s' (use .yaml, .yml, or .json)", ext)

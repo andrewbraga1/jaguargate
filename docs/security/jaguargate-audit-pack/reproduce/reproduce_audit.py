@@ -158,6 +158,17 @@ def extract_json_assistant_outputs(client_body: str):
                 args_str = fn.get("arguments") if isinstance(fn.get("arguments"), str) else ""
                 return content, args_str
             return content, ""
+    res_obj = obj.get("result")
+    if isinstance(res_obj, dict):
+        items = res_obj.get("content") or res_obj.get("contents")
+        if isinstance(items, list) and items:
+            first = items[0] or {}
+            if isinstance(first, dict):
+                if isinstance(first.get("text"), str):
+                    return first["text"], ""
+                emb = first.get("resource")
+                if isinstance(emb, dict) and isinstance(emb.get("text"), str):
+                    return emb["text"], ""
     return "", ""
 
 

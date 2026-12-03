@@ -1213,3 +1213,49 @@ func BenchmarkOWASPInputEngine(b *testing.B) {
 		}
 	})
 }
+
+type staleStubKV struct {
+	data map[string]string
+}
+
+func (s *staleStubKV) Set(key, value string, _ time.Duration) (string, error) {
+	s.data[key] = value
+	return "", nil
+}
+
+func (s *staleStubKV) Get(key string) (string, string, error) {
+	val, ok := s.data[key]
+	if !ok {
+		return "", "", fmt.Errorf("not found")
+	}
+	return val, "", nil
+}
+
+func TestGLOBAL05_VaultRejectsExpiredExternalEnvelope(t *testing.T) {
+	t0 := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	now := t0
+
+	kv := &staleStubKV{data: make(map[string]string)}
+	vaultA := NewPIIVault()
+	vaultA.SetClock(func() time.Time { return now })
+	vaultA.SetExternalStore(kv)
+
+	cfg := config.DefaultConfig().Guards.PIIVault
+	cfg.TTLSeconds = 2
+
+	masked, _, count, err := vaultA.MaskTextWithSessionChecked("sess-exp", "CPF 52998224725", cfg, false)
+	if err != nil || count != 1 || strings.Contains(masked, "52998224725") {
+		t.Fatalf("unexpected mask result: masked=%q count=%d err=%v", masked, count, err)
+	}
+
+	// Second replica with empty L1 reading from stale ExternalKV after TTL expired
+	vaultB := NewPIIVault()
+	vaultB.SetClock(func() time.Time { return now })
+	vaultB.SetExternalStore(kv)
+
+	now = t0.Add(3 * time.Second)
+	restored := vaultB.RestoreTextWithSession("sess-exp", masked)
+	if strings.Contains(restored, "52998224725") || restored != masked {
+		t.Fatalf("SECURITY FAILURE (GLOBAL-05): vaultB restored expired external envelope: %q", restored)
+	}
+}

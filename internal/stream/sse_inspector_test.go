@@ -853,6 +853,109 @@ func TestSSEToolCallArgumentsDLPAndStatefulMultiChunkPEM(t *testing.T) {
 	}
 }
 
+func TestGLOBAL06_AnthropicToolTrackerCapEnforcedAcrossAllModes(t *testing.T) {
+	// Build a stream with 50 distinct Anthropic tool indices:
+	// - Indices 0..35 emit content_block_start + input_json_delta + content_block_stop
+	// - Indices 36..49 emit orphan input_json_delta WITHOUT content_block_start
+	var sseBuilder strings.Builder
+	for idx := 0; idx < 36; idx++ {
+		sseBuilder.WriteString(fmt.Sprintf(
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":%d,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_%d\",\"name\":\"safe_tool\",\"input\":{}}}\n\n",
+			idx, idx,
+		))
+		sseBuilder.WriteString(fmt.Sprintf(
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"k\\\":%d}\"}}\n\n",
+			idx, idx,
+		))
+		sseBuilder.WriteString(fmt.Sprintf(
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\n",
+			idx,
+		))
+	}
+	for idx := 36; idx < 50; idx++ {
+		sseBuilder.WriteString(fmt.Sprintf(
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"orphan\\\":%d}\"}}\n\n",
+			idx, idx,
+		))
+	}
+	rawStream := sseBuilder.String()
+
+	for _, mode := range []string{"shadow", "sanitize_and_warn", "hard_block"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.ApplyPreset()
+			cfg.Core.Mode = mode
+			cfg.Whitelist.EnforceToolWhitelist = true
+			cfg.Whitelist.AllowedTools = []string{"safe_tool"}
+
+			var finalStatus string
+			var finalCodes []string
+			insp := NewSSEInspector(
+				io.NopCloser(strings.NewReader(rawStream)),
+				&cfg,
+				guards.NewPIIVault(),
+				guards.InspectionResult{Status: "CLEAN", SessionID: "sess-g06-" + mode},
+				nil,
+			)
+			insp.SetOnComplete(func(status, _ string, codes []string, _ int) {
+				finalStatus = status
+				finalCodes = codes
+			})
+
+			outBytes, err := io.ReadAll(insp)
+			if err != nil {
+				t.Fatalf("[%s] ReadAll failed: %v", mode, err)
+			}
+
+			if gotCount := insp.TrackerCount(); gotCount > maxTrackersPerStream {
+				t.Fatalf("SECURITY FAILURE (GLOBAL-06) [%s]: toolTrackers grew to %d (exceeds cap %d)", mode, gotCount, maxTrackersPerStream)
+			}
+			if !slices.Contains(finalCodes, "JG-CFG-202") {
+				t.Fatalf("[%s] expected saturation code JG-CFG-202 in completion telemetry, got %v", mode, finalCodes)
+			}
+
+			outStr := string(outBytes)
+			if mode == "shadow" {
+				if finalStatus != "SHADOW_FLAGGED" {
+					t.Fatalf("[shadow] expected SHADOW_FLAGGED, got %q", finalStatus)
+				}
+				// In shadow mode, events pass through unmutated while tracker map stays <= 32
+				if !strings.Contains(outStr, `\"orphan\":49`) {
+					t.Fatalf("[shadow] expected pass-through of overflow event in shadow mode, got:\n%s", outStr)
+				}
+			} else {
+				if finalStatus != "SANITIZED" {
+					t.Fatalf("[%s] expected SANITIZED, got %q", mode, finalStatus)
+				}
+				if strings.Contains(outStr, `\"orphan\":49`) {
+					t.Fatalf("[%s] overflow delta beyond 32 trackers was not dropped", mode)
+				}
+			}
+		})
+	}
+
+	// Also verify Anthropic content_block_start initial text & tool_use.input DLP
+	cfgDLP := config.DefaultConfig()
+	cfgDLP.ApplyPreset()
+	initialBlockSSE := "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Chave espontanea AKIAZ9X8W7V6U5T4S3R2 fim.\"}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"safe_tool\",\"input\":{\"aws\":\"AKIAIOSFODNN7EXAMPLE\"}}}\n\n"
+	inspDLP := NewSSEInspector(
+		io.NopCloser(strings.NewReader(initialBlockSSE)),
+		&cfgDLP,
+		guards.NewPIIVault(),
+		guards.InspectionResult{Status: "CLEAN", SessionID: "sess-anth-init"},
+		nil,
+	)
+	dlpOutBytes, err := io.ReadAll(inspDLP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlpOut := string(dlpOutBytes)
+	if strings.Contains(dlpOut, "AKIAZ9X8W7V6U5T4S3R2") || strings.Contains(dlpOut, "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("initial Anthropic content_block_start leaked raw AWS key:\n%s", dlpOut)
+	}
+}
+
 func BenchmarkSSERuneSlidingWindow(b *testing.B) {
 	cfg := config.DefaultConfig()
 	cfg.ApplyPreset()

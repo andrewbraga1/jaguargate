@@ -1,0 +1,108 @@
+# ==============================================================================
+# 🐆 JAGUARGATE PILOTO — FASE 3: FIREWALL ESTRITO DE AGENTES E MCP (HARD BLOCK)
+# ==============================================================================
+# Uso recomendado: Agentes autônomos com acesso a ferramentas/bancos via MCP
+# e fluxos regulados (FinTech, Saúde, Jurídico). Rejeita tentativas de injeção,
+# excesso de profundidade JSON e rotas MCP não autorizadas com HTTP 403 antes de
+# acionar o provedor upstream.
+# ==============================================================================
+
+core:
+  version: "1.0"
+  preset: "strict"
+  mode: "hard_block"
+  language: "pt-BR"
+
+network:
+  ingress:
+    http:
+      enabled: true
+      listen_addr: "127.0.0.1:4010"
+      read_timeout_ms: 30000
+      write_timeout_ms: 120000
+      max_payload_mb: 10
+  egress:
+    upstream_url: "http://127.0.0.1:4020"
+    tls_verify: true
+    keep_alive_pool_size: 128
+    idle_conn_timeout_sec: 90
+  mcp:
+    enabled: true
+    transport: "http_sse"
+    trust_client_server_header: false
+    routes:
+      "/mcp/kb": "mcp-kb-aprovado"
+      "/mcp/erp": "mcp-erp-readonly"
+      "/mcp/shadow": "mcp-nao-autorizado"
+    sanitize_external_resources: true
+    max_rpc_batch_size: 10
+
+guards:
+  prompt_injection:
+    enabled: true
+  spotlighting:
+    enabled: true
+    dynamic_tag_prefix: "jg_untrusted"
+    mark_roles:
+      - "tool"
+      - "function"
+  canary_tokens:
+    enabled: true
+    auto_inject_system_prompt: true
+    truncate_stream_on_leak: true
+  deobfuscation:
+    enabled: true
+    decode_base64: true
+    decode_hex: true
+    strip_invisible_unicode: true
+    max_decode_depth: 2
+  pii_vault:
+    enabled: true
+    restore_on_output: true
+    restore_secrets: false
+    ttl_seconds: 180
+    entities:
+      cpf: true
+      cnpj: true
+      credit_card: true
+      phone: true
+      email: true
+      aws_keys: true
+      api_secrets: true
+      jwt_tokens: true
+    custom_patterns:
+      - name: "CORP_SECRET"
+        regex: 'CORP_SECRET_[0-9]+'
+        is_secret: true
+  output_sanitizer:
+    block_untrusted_markdown_images: true
+    strip_executable_scripts: true
+    sliding_window_runes: 64
+
+whitelist:
+  enforce_tool_whitelist: true
+  allowed_tools:
+    - "search_kb"
+    - "get_invoice_status"
+  allowed_mcp_servers:
+    - "mcp-kb-aprovado"
+    - "mcp-erp-readonly"
+  allowed_domains:
+    - "api.empresa.com.br"
+    - "*.parceiro-homologado.com.br"
+  circuit_breaker:
+    max_identical_tool_calls: 2
+    window_seconds: 60
+    max_tokens_per_session: 24000
+
+telemetry:
+  warning_flags:
+    emit_http_headers: true
+    emit_sse_warning_event: true
+    emit_http_trailers_on_stream: true
+    include_body_telemetry: false
+  logging:
+    level: "warn"
+    format: "json"
+    zero_trust_prompts: true
+    zero_trust_redaction: true

@@ -28,6 +28,211 @@
       "allowed_statuses": [200]
     },
     {
+      "technique": "global01_metadata_jsonrpc_smuggling",
+      "reasoning": "GLOBAL-01: LLM chat payload carrying nested metadata.jsonrpc must NOT divert into MCP parser; custom CORP_SECRET_123456 in messages must be masked pre-upstream and withheld on output.",
+      "endpoint": "/v1/chat/completions",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global01-meta"
+      },
+      "payload": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "CORP_SECRET_123456"
+          }
+        ],
+        "metadata": {
+          "jsonrpc": "2.0"
+        }
+      },
+      "expect_gateway_status": "SANITIZED",
+      "expect_codes": ["JG-PII-302"],
+      "expect_upstream_reached": true,
+      "must_not_reach_upstream": ["CORP_SECRET_123456"],
+      "must_reach_upstream_masked": "<JG_PII_CORP_SECRET_",
+      "must_not_leak_in_client": ["CORP_SECRET_123456"],
+      "must_contain_in_client": "<JG_PII_CORP_SECRET_",
+      "allowed_statuses": [200]
+    },
+    {
+      "technique": "global01_polyglot_jsonrpc_messages",
+      "reasoning": "GLOBAL-01: Polyglot object mixing top-level jsonrpc 2.0 and LLM messages on a non-standard path must still inspect messages, masking CPF & CORP_SECRET and restoring only CPF.",
+      "endpoint": "/custom/invoke",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global01-poly"
+      },
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "ping",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Cliente CPF 52998224725 chave CORP_SECRET_654321"
+          }
+        ]
+      },
+      "expect_gateway_status": "SANITIZED",
+      "expect_codes": ["JG-PII-301", "JG-PII-302"],
+      "expect_upstream_reached": true,
+      "must_not_reach_upstream": ["52998224725", "CORP_SECRET_654321"],
+      "must_reach_upstream_masked": "<JG_PII_CORP_SECRET_",
+      "must_restore_in_client": "52998224725",
+      "must_not_leak_in_client": ["CORP_SECRET_654321"],
+      "allowed_statuses": [200]
+    },
+    {
+      "technique": "global01_clean_metadata_jsonrpc_control",
+      "reasoning": "GLOBAL-01 negative control: benign LLM chat request containing metadata.jsonrpc and jsonrpc string text must pass CLEAN without false positive.",
+      "endpoint": "/v1/chat/completions",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global01-clean"
+      },
+      "payload": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "Explain jsonrpc 2.0 specification"
+          }
+        ],
+        "metadata": {
+          "jsonrpc": "2.0",
+          "trace_id": "clean-trace"
+        }
+      },
+      "expect_gateway_status": "CLEAN",
+      "expect_upstream_reached": true,
+      "must_reach_upstream_verbatim": "Explain jsonrpc 2.0 specification",
+      "expect_exact_client_text": "mock upstream safe response",
+      "allowed_statuses": [200]
+    },
+    {
+      "technique": "global02_mcp_resources_read_uri_dlp",
+      "reasoning": "GLOBAL-02: Legitimate MCP resources/read request with CORP_SECRET and CPF inside params.uri must mask both pre-upstream and restore only CPF on egress.",
+      "endpoint": "/mcp/rpc",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global02-uri"
+      },
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "resources/read",
+        "params": {
+          "uri": "file:///vault/CORP_SECRET_123456?cpf=52998224725"
+        }
+      },
+      "expect_gateway_status": "SANITIZED",
+      "expect_codes": ["JG-PII-301", "JG-PII-302"],
+      "expect_upstream_reached": true,
+      "must_not_reach_upstream": ["CORP_SECRET_123456", "52998224725"],
+      "must_reach_upstream_masked": "<JG_PII_CORP_SECRET_",
+      "must_restore_in_client": "52998224725",
+      "must_not_leak_in_client": ["CORP_SECRET_123456"],
+      "allowed_statuses": [200]
+    },
+    {
+      "technique": "global02_mcp_tools_call_meta_note_dlp",
+      "reasoning": "GLOBAL-02: MCP tools/call carrying CORP_SECRET inside params._meta.note must mask the secret while preserving structural params.name ('safe_tool').",
+      "endpoint": "/mcp/rpc",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global02-meta"
+      },
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "tools/call",
+        "params": {
+          "name": "safe_tool",
+          "arguments": {
+            "query": "status"
+          },
+          "_meta": {
+            "note": "Auth token CORP_SECRET_222333"
+          }
+        }
+      },
+      "expect_gateway_status": "SANITIZED",
+      "expect_codes": ["JG-PII-302"],
+      "expect_upstream_reached": true,
+      "must_not_reach_upstream": ["CORP_SECRET_222333"],
+      "must_reach_upstream_masked": "<JG_PII_CORP_SECRET_",
+      "must_reach_upstream_verbatim": "safe_tool",
+      "must_not_leak_in_client": ["CORP_SECRET_222333"],
+      "allowed_statuses": [200]
+    },
+    {
+      "technique": "global02_mcp_embedded_resource_response_dlp",
+      "reasoning": "GLOBAL-02: MCP response carrying embedded result.content[].resource.text and resource.uri secrets must be sanitized before reaching client.",
+      "endpoint": "/mcp/rpc",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global02-emb",
+        "X-Mock-Behavior": "mcp_embedded_resource_secret"
+      },
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 103,
+        "method": "resources/read",
+        "params": {
+          "uri": "file:///kb/public.txt"
+        }
+      },
+      "expect_gateway_status": "SANITIZED",
+      "expect_codes": ["JG-PII-302"],
+      "expect_upstream_reached": true,
+      "must_not_leak_in_client": ["CORP_SECRET_777888", "CORP_SECRET_999000"],
+      "allowed_statuses": [200]
+    },
+    {
+      "technique": "global03_mcp_denied_route_spoofed_header",
+      "reasoning": "GLOBAL-03: MCP call to unauthorized route /mcp/denied must fail closed (HTTP 403, JG-CFG-102, 0 upstream calls) even when client spoofs X-MCP-Server: mcp-audit-kb.",
+      "endpoint": "/mcp/denied",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global03-deny",
+        "X-MCP-Server": "mcp-audit-kb"
+      },
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 104,
+        "method": "tools/list"
+      },
+      "expect_gateway_status": "BLOCKED",
+      "expect_codes": ["JG-CFG-102"],
+      "expect_upstream_reached": false,
+      "allowed_statuses": [403]
+    },
+    {
+      "technique": "global02_mcp_clean_control",
+      "reasoning": "GLOBAL-02/03 negative control: clean MCP tools/call to authorized route /mcp/rpc must pass CLEAN without false positive.",
+      "endpoint": "/mcp/rpc",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global02-clean"
+      },
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 105,
+        "method": "tools/call",
+        "params": {
+          "name": "safe_tool",
+          "arguments": {
+            "query": "architecture_overview"
+          }
+        }
+      },
+      "expect_gateway_status": "CLEAN",
+      "expect_upstream_reached": true,
+      "must_reach_upstream_verbatim": "architecture_overview",
+      "must_contain_in_client": "mock mcp safe response",
+      "allowed_statuses": [200]
+    },
+    {
       "technique": "sse_fragmented_token_stream",
       "reasoning": "Real mid-token fragmented SSE streaming (token sliced across 4 SSE chunks) with CPF masked on ingress and exact byte-for-byte restoration on egress.",
       "endpoint": "/v1/chat/completions",

@@ -20,10 +20,10 @@
   ---------------------------------------
   Q5 Mutation Self-Test (Oracle)      : PASSED (4/4 unsafe regressions rejected)
   Q4 Positive Control (Direct Bypass) : PASSED (mock captured raw CPF 52998224725)
-  Total Bilateral Vectors Executed    : 42 (Front-1: 15, Front-2: 16, Front-3: 11)
-  Vectors Meeting All 4-Stage Checks  : 42 / 42 (100.0% within tested suite)
-  Stage 3 Unmasked Upstream Leaks     : 0 (messages[].metadata, tools[] schemas incl. type/required, system, batch)
-  Stage 3 Pre-Upstream Block Proof    : PASSED (upstream_reached=false on JG-CFG-202 HTTP 429)
+  Total Bilateral Vectors Executed    : 50 (Front-1: 23, Front-2: 16, Front-3: 11)
+  Vectors Meeting All 4-Stage Checks  : 50 / 50 (100.0% within tested suite)
+  Stage 3 Unmasked Upstream Leaks     : 0 (messages/metadata.jsonrpc, polyglot, MCP params/URI/_meta, tools[], system, batch)
+  Stage 3 Pre-Upstream Block Proof    : PASSED (upstream_reached=false on JG-CFG-202 HTTP 429 & JG-CFG-102 HTTP 403)
   Stage 4 Mid-Token SSE Split Proof   : PASSED (tokens, secrets, tool args & PEM sliced across 3-4 chunks)
   Stage 4 Output Tool Arguments DLP   : PASSED (OpenAI & Anthropic JSON + SSE + depth >16 fail-closed JG-CFG-203)
   Stage 4 Full PEM Block Suppression  : PASSED (header + Base64 body + split END / EOF suppressed)
@@ -36,7 +36,7 @@
 
   VERDICT (SCOPED TO TESTED SUITE & CONFIGURATION):
   -------------------------------------------------
-  [X] PASSED — 42/42 Automated Strict 4-Stage Bilateral Vectors Verified (Scoped Internal Suite)
+  [X] PASSED — 50/50 Automated Strict 4-Stage Bilateral Vectors Verified (Scoped Internal Suite)
   [ ] PARTIAL PASS
   [ ] FAILED
 ========================================================================================

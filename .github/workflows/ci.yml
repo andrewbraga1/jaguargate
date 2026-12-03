@@ -49,6 +49,9 @@ jobs:
       - name: Verify Gate 5 Runner File-Preservation & Cleanup Invariants
         run: bash docs/security/jaguargate-audit-pack/reproduce/test_runner_preservation.sh
 
+      - name: Execute 3-Phase Pilot Deployment Validation Suite (Shadow -> Balanced -> Strict)
+        run: bash docs/pilot/run_pilot_validation.sh 4110 4120
+
       - name: Execute Gate 5 Self-Contained 4-Stage Bilateral Audit Suite
         env:
           JAGUARGATE_REPORT_PATH: ${{ runner.temp }}/gate5-report-${{ github.run_id }}/full_campaign_report.json

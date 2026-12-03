@@ -35,8 +35,8 @@ type memItem struct {
 	expiresAt time.Time
 }
 
-// HybridStore provides an L1 in-memory store backed by an optional L2 Redis server
-// using AES-256-GCM encryption and automatic Fail-Open resilience (JG-EXT-602).
+// HybridStore provides an L1 in-memory store backed by an optional L2 Redis/Valkey server
+// using AES-256-GCM encryption and explicit Fail-Open / Fail-Closed semantics (JG-EXT-602).
 type HybridStore struct {
 	mu        sync.RWMutex
 	l1        map[string]memItem
@@ -47,17 +47,24 @@ type HybridStore struct {
 	redisTLS  bool
 	failOpen  bool
 	aead      cipher.AEAD
+	nowFunc   func() time.Time
 }
 
 // NewHybridStore initializes the L1/L2 state store from configuration.
 func NewHybridStore(cfg config.StateStoreConfig) (*HybridStore, error) {
+	drv := strings.ToLower(strings.TrimSpace(cfg.Driver))
+	switch drv {
+	case "":
+		drv = "memory"
+	case "valkey":
+		drv = "redis"
+	}
+
 	s := &HybridStore{
 		l1:       make(map[string]memItem, 512),
-		driver:   strings.ToLower(strings.TrimSpace(cfg.Driver)),
+		driver:   drv,
 		failOpen: cfg.FailOpenToLocalMemory,
-	}
-	if s.driver == "" {
-		s.driver = "memory"
+		nowFunc:  time.Now,
 	}
 
 	// Initialize AES-256-GCM cipher if key environment variable is set or driver is redis
@@ -87,7 +94,30 @@ func NewHybridStore(cfg config.StateStoreConfig) (*HybridStore, error) {
 	return s, nil
 }
 
-// Set stores a key-value pair with TTL. Returns warning code "JG-EXT-602" if Redis fails open to L1 memory.
+// SetClock injects a custom clock function for deterministic TTL boundary testing.
+func (s *HybridStore) SetClock(fn func() time.Time) {
+	s.mu.Lock()
+	if fn == nil {
+		s.nowFunc = time.Now
+	} else {
+		s.nowFunc = fn
+	}
+	s.mu.Unlock()
+}
+
+func (s *HybridStore) now() time.Time {
+	s.mu.RLock()
+	fn := s.nowFunc
+	s.mu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
+}
+
+// Set stores a key-value pair with TTL.
+// When driver=="redis" and fail_open_to_local_memory==false, L2 persistence MUST succeed before
+// writing to L1; on L2 failure, L1 is left untouched and ErrRedisUnavailable / network error is returned.
 func (s *HybridStore) Set(key, value string, ttl time.Duration) (string, error) {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
@@ -102,29 +132,31 @@ func (s *HybridStore) Set(key, value string, ttl time.Duration) (string, error) 
 		storedVal = enc
 	}
 
-	// Always write to L1 local cache for sub-microsecond local reads
-	s.setL1(key, storedVal, ttl)
-
 	if s.driver == "redis" {
 		if s.redisAddr == "" {
 			if s.failOpen {
+				s.setL1(key, storedVal, ttl)
 				return "JG-EXT-602", nil
 			}
 			return "JG-EXT-602", ErrRedisUnavailable
 		}
-		if err := s.redisSetEx(key, storedVal, int(ttl.Seconds())); err != nil {
+		if err := s.redisPSetEx(key, storedVal, ttl); err != nil {
 			if s.failOpen {
+				s.setL1(key, storedVal, ttl)
 				return "JG-EXT-602", nil
 			}
 			return "JG-EXT-602", err
 		}
+		s.setL1(key, storedVal, ttl)
+		return "", nil
 	}
 
+	s.setL1(key, storedVal, ttl)
 	return "", nil
 }
 
 // Get retrieves and decrypts a key. Checks L1 first, then L2 Redis if configured.
-// Never returns unauthenticated/corrupted ciphertext on AES-GCM failure (fail-closed cryptography).
+// L1 cache population on L2 hits is strictly bounded by the remaining Redis PTTL so L1 never extends TTL.
 func (s *HybridStore) Get(key string) (string, string, error) {
 	if raw, ok := s.getL1(key); ok {
 		if s.aead != nil {
@@ -144,7 +176,7 @@ func (s *HybridStore) Get(key string) (string, string, error) {
 			}
 			return "", "JG-EXT-602", ErrRedisUnavailable
 		}
-		raw, err := s.redisGet(key)
+		raw, remTTL, hasRemTTL, err := s.redisGetWithTTL(key)
 		if err != nil {
 			if errors.Is(err, ErrKeyNotFound) {
 				return "", "", ErrKeyNotFound
@@ -155,16 +187,28 @@ func (s *HybridStore) Get(key string) (string, string, error) {
 			return "", "JG-EXT-602", err
 		}
 
+		// If Redis reports the key expired between GET and PTTL (<= 0), do not return or cache it
+		if hasRemTTL && remTTL <= 0 {
+			return "", "", ErrKeyNotFound
+		}
+
+		dec := raw
 		if s.aead != nil {
-			dec, decErr := s.Decrypt(raw)
+			decrypted, decErr := s.Decrypt(raw)
 			if decErr != nil {
 				return "", "", fmt.Errorf("%w: %v", ErrDecryptionFailed, decErr)
 			}
-			s.setL1(key, raw, 60*time.Second)
-			return dec, "", nil
+			dec = decrypted
 		}
-		s.setL1(key, raw, 60*time.Second)
-		return raw, "", nil
+
+		l1TTL := 60 * time.Second
+		if hasRemTTL && remTTL < l1TTL {
+			l1TTL = remTTL
+		}
+		if l1TTL > 0 {
+			s.setL1(key, raw, l1TTL)
+		}
+		return dec, "", nil
 	}
 
 	return "", "", ErrKeyNotFound
@@ -205,11 +249,11 @@ func (s *HybridStore) Decrypt(encoded string) (string, error) {
 }
 
 func (s *HybridStore) setL1(key, val string, ttl time.Duration) {
+	now := s.now()
 	s.mu.Lock()
-	now := time.Now()
 	if len(s.l1) >= 8192 {
 		for k, v := range s.l1 {
-			if now.After(v.expiresAt) {
+			if !now.Before(v.expiresAt) {
 				delete(s.l1, k)
 			}
 		}
@@ -235,10 +279,11 @@ func (s *HybridStore) setL1(key, val string, ttl time.Duration) {
 }
 
 func (s *HybridStore) getL1(key string) (string, bool) {
+	now := s.now()
 	s.mu.RLock()
 	item, ok := s.l1[key]
 	s.mu.RUnlock()
-	if !ok || time.Now().After(item.expiresAt) {
+	if !ok || !now.Before(item.expiresAt) {
 		return "", false
 	}
 	return item.val, true
@@ -286,10 +331,28 @@ func (s *HybridStore) dialRedis() (net.Conn, error) {
 	return dialer.Dial("tcp", s.redisAddr)
 }
 
-// Zero-dependency Redis Serialization Protocol (RESP) client with 25ms strict timeout.
-func (s *HybridStore) redisSetEx(key, val string, ttlSec int) error {
-	if ttlSec <= 0 {
-		ttlSec = 60
+func (s *HybridStore) authRedisIfNeeded(conn net.Conn, reader *bufio.Reader) error {
+	if s.redisPass == "" {
+		return nil
+	}
+	var authErr error
+	if s.redisUser != "" {
+		authErr = writeRESPCommand(conn, "AUTH", s.redisUser, s.redisPass)
+	} else {
+		authErr = writeRESPCommand(conn, "AUTH", s.redisPass)
+	}
+	if authErr != nil {
+		return authErr
+	}
+	_, err := readRESPReply(reader)
+	return err
+}
+
+// Zero-dependency Redis Serialization Protocol (RESP) client with 25ms strict timeout and millisecond PSETEX.
+func (s *HybridStore) redisPSetEx(key, val string, ttl time.Duration) error {
+	ttlMs := ttl.Milliseconds()
+	if ttlMs <= 0 {
+		ttlMs = 60000
 	}
 	conn, err := s.dialRedis()
 	if err != nil {
@@ -299,56 +362,60 @@ func (s *HybridStore) redisSetEx(key, val string, ttlSec int) error {
 	_ = conn.SetDeadline(time.Now().Add(25 * time.Millisecond))
 
 	reader := bufio.NewReader(conn)
-	if s.redisPass != "" {
-		var authErr error
-		if s.redisUser != "" {
-			authErr = writeRESPCommand(conn, "AUTH", s.redisUser, s.redisPass)
-		} else {
-			authErr = writeRESPCommand(conn, "AUTH", s.redisPass)
-		}
-		if authErr != nil {
-			return authErr
-		}
-		if _, err := readRESPReply(reader); err != nil {
-			return err
-		}
+	if err := s.authRedisIfNeeded(conn, reader); err != nil {
+		return err
 	}
 
-	if err := writeRESPCommand(conn, "SETEX", key, strconv.Itoa(ttlSec), val); err != nil {
+	if err := writeRESPCommand(conn, "PSETEX", key, strconv.FormatInt(ttlMs, 10), val); err != nil {
 		return err
 	}
 	_, err = readRESPReply(reader)
 	return err
 }
 
-func (s *HybridStore) redisGet(key string) (string, error) {
+// redisGetWithTTL pipelines GET and PTTL on a single connection so L1 caching never outlives L2 TTL.
+func (s *HybridStore) redisGetWithTTL(key string) (string, time.Duration, bool, error) {
 	conn, err := s.dialRedis()
 	if err != nil {
-		return "", err
+		return "", 0, false, err
 	}
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(25 * time.Millisecond))
 
 	reader := bufio.NewReader(conn)
-	if s.redisPass != "" {
-		var authErr error
-		if s.redisUser != "" {
-			authErr = writeRESPCommand(conn, "AUTH", s.redisUser, s.redisPass)
-		} else {
-			authErr = writeRESPCommand(conn, "AUTH", s.redisPass)
-		}
-		if authErr != nil {
-			return "", authErr
-		}
-		if _, err := readRESPReply(reader); err != nil {
-			return "", err
-		}
+	if err := s.authRedisIfNeeded(conn, reader); err != nil {
+		return "", 0, false, err
 	}
 
 	if err := writeRESPCommand(conn, "GET", key); err != nil {
-		return "", err
+		return "", 0, false, err
 	}
-	return readRESPReply(reader)
+	if err := writeRESPCommand(conn, "PTTL", key); err != nil {
+		return "", 0, false, err
+	}
+
+	raw, getErr := readRESPReply(reader)
+	pttlStr, pttlErr := readRESPReply(reader)
+	if getErr != nil {
+		return "", 0, false, getErr
+	}
+	if pttlErr != nil {
+		return raw, 0, false, pttlErr
+	}
+
+	pttlMs, parseErr := strconv.ParseInt(strings.TrimSpace(pttlStr), 10, 64)
+	if parseErr != nil {
+		return raw, 0, false, parseErr
+	}
+	if pttlMs == -2 {
+		// Key expired immediately after GET
+		return "", 0, true, ErrKeyNotFound
+	}
+	if pttlMs == -1 {
+		// Key exists in Redis without an associated TTL
+		return raw, 0, false, nil
+	}
+	return raw, time.Duration(pttlMs) * time.Millisecond, true, nil
 }
 
 func writeRESPCommand(w io.Writer, args ...string) error {
@@ -382,6 +449,8 @@ func readRESPReply(r *bufio.Reader) (string, error) {
 		return line[1:], nil
 	case '-': // Error (-ERR ...)
 		return "", fmt.Errorf("redis error: %s", line[1:])
+	case ':': // Integer reply (:1500)
+		return line[1:], nil
 	case '$': // Bulk string ($len\r\npayload\r\n)
 		length, err := strconv.Atoi(line[1:])
 		if err != nil {

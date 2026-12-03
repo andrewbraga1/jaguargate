@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -68,10 +69,13 @@ type EgressConfig struct {
 }
 
 type MCPConfig struct {
-	Enabled                   bool   `yaml:"enabled" json:"enabled"`
-	Transport                 string `yaml:"transport" json:"transport"`
-	MaxRPCBatchSize           int    `yaml:"max_rpc_batch_size" json:"max_rpc_batch_size"`
-	SanitizeExternalResources bool   `yaml:"sanitize_external_resources" json:"sanitize_external_resources"`
+	Enabled                   bool              `yaml:"enabled" json:"enabled"`
+	Transport                 string            `yaml:"transport" json:"transport"`
+	ServerID                  string            `yaml:"server_id,omitempty" json:"server_id,omitempty"`
+	TrustClientServerHeader   bool              `yaml:"trust_client_server_header,omitempty" json:"trust_client_server_header,omitempty"`
+	Routes                    map[string]string `yaml:"routes,omitempty" json:"routes,omitempty"`
+	MaxRPCBatchSize           int               `yaml:"max_rpc_batch_size" json:"max_rpc_batch_size"`
+	SanitizeExternalResources bool              `yaml:"sanitize_external_resources" json:"sanitize_external_resources"`
 }
 
 type WhitelistConfig struct {
@@ -386,15 +390,32 @@ func DefaultConfig() Config {
 	}
 }
 
+// IsMCPServerRestricted reports whether MCP server destination authorization is active.
+// Wildcard "*" permits any configured destination; any non-wildcard list (including an empty
+// list produced by strict preset or explicit []) enforces fail-closed authorization.
+func (c *Config) IsMCPServerRestricted() bool {
+	if c == nil {
+		return true
+	}
+	return !slices.Contains(c.Whitelist.AllowedMCPServers, "*")
+}
+
 // ApplyPreset adjusts operational mode and strictness based on core.preset.
 func (c *Config) ApplyPreset() {
+	validModes := []string{"shadow", "sanitize_and_warn", "hard_block"}
+	hasValidOrEmptyMode := c.Core.Mode == "" || slices.Contains(validModes, c.Core.Mode)
+
 	switch strings.ToLower(strings.TrimSpace(c.Core.Preset)) {
 	case "permissive":
-		c.Core.Mode = "shadow"
+		if hasValidOrEmptyMode {
+			c.Core.Mode = "shadow"
+		}
 	case "strict":
-		c.Core.Mode = "hard_block"
+		if hasValidOrEmptyMode {
+			c.Core.Mode = "hard_block"
+		}
 		c.Whitelist.EnforceToolWhitelist = true
-		// In strict mode ("maximum armor"), wildcard "*" is removed so only explicitly declared tools are permitted
+		// In strict mode ("maximum armor"), wildcard "*" is removed so only explicitly declared tools/servers are permitted
 		if slices.Contains(c.Whitelist.AllowedTools, "*") {
 			var filtered []string
 			for _, t := range c.Whitelist.AllowedTools {
@@ -414,12 +435,14 @@ func (c *Config) ApplyPreset() {
 			c.Whitelist.AllowedMCPServers = filtered
 		}
 	case "balanced", "":
-		if c.Core.Preset == "" {
+		if strings.TrimSpace(c.Core.Preset) == "" {
 			c.Core.Preset = "balanced"
 		}
 		if c.Core.Mode == "" {
 			c.Core.Mode = "sanitize_and_warn"
 		}
+	default:
+		// Preserve unknown preset string so Validate() fails closed with a clear diagnostic
 	}
 	if strings.TrimSpace(c.Core.Language) == "" {
 		c.Core.Language = "en"
@@ -434,24 +457,138 @@ func (c *Config) ApplyPreset() {
 	}
 }
 
-// Validate verifies structural invariants of the configuration contract.
+// Warnings returns non-fatal configuration advisories (e.g. policies that will deny all traffic of a class).
+func (c *Config) Warnings() []string {
+	var w []string
+	if c.Network.MCP.Enabled && c.IsMCPServerRestricted() && len(c.Whitelist.AllowedMCPServers) == 0 {
+		w = append(w, "whitelist.allowed_mcp_servers is empty while MCP inspection is enabled: every MCP JSON-RPC request will be denied (JG-CFG-102). "+
+			"List the allowed servers, bind routes via network.mcp.routes/server_id, or set [\"*\"] to allow any configured destination.")
+	}
+	if c.Network.MCP.TrustClientServerHeader {
+		w = append(w, "network.mcp.trust_client_server_header=true: X-MCP-Server is client-controlled; enable only behind a trusted edge that sets it.")
+	}
+	return w
+}
+
+// Validate verifies structural, enum, boundary, and regular-expression invariants of the configuration contract.
 func (c *Config) Validate() error {
 	if c.Core.Version == "" {
 		c.Core.Version = "1.0"
 	}
+
+	validPresets := []string{"permissive", "balanced", "strict"}
+	if !slices.Contains(validPresets, strings.ToLower(strings.TrimSpace(c.Core.Preset))) {
+		return fmt.Errorf("invalid core.preset %q (must be permissive, balanced, or strict)", c.Core.Preset)
+	}
+
 	validModes := []string{"shadow", "sanitize_and_warn", "hard_block"}
 	if !slices.Contains(validModes, c.Core.Mode) {
 		return fmt.Errorf("invalid core.mode %q (must be shadow, sanitize_and_warn, or hard_block)", c.Core.Mode)
 	}
+
+	langLower := strings.ToLower(strings.TrimSpace(c.Core.Language))
+	if !slices.Contains([]string{"en", "pt-br", "pt"}, langLower) {
+		return fmt.Errorf("invalid core.language %q (must be en or pt-BR)", c.Core.Language)
+	}
+
+	if c.Network.Ingress.HTTP.ReadTimeoutMs < 0 || c.Network.Ingress.HTTP.WriteTimeoutMs < 0 {
+		return errors.New("network.ingress.http timeouts must be non-negative")
+	}
+	if c.Network.Ingress.HTTP.MaxPayloadMB < 0 || c.Network.Ingress.HTTP.MaxPayloadMB > 1024 {
+		return fmt.Errorf("invalid network.ingress.http.max_payload_mb %d (must be between 0 and 1024)", c.Network.Ingress.HTTP.MaxPayloadMB)
+	}
+
 	if c.Network.Egress.UpstreamURL == "" && c.Network.Egress.UpstreamUnixSocket == "" {
 		return errors.New("network.egress.upstream_url or upstream_unix_socket is required")
 	}
 	if c.Network.Egress.UpstreamURL != "" {
-		if _, err := url.ParseRequestURI(c.Network.Egress.UpstreamURL); err != nil {
-			return fmt.Errorf("invalid network.egress.upstream_url %q: %w", c.Network.Egress.UpstreamURL, err)
+		u, err := url.ParseRequestURI(c.Network.Egress.UpstreamURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("invalid network.egress.upstream_url %q (must be a valid http:// or https:// URL)", c.Network.Egress.UpstreamURL)
 		}
 	}
-	if strings.EqualFold(c.Extensions.StateStore.Driver, "redis") {
+	if c.Network.Egress.KeepAlivePoolSize < 0 || c.Network.Egress.IdleConnTimeoutSec < 0 {
+		return errors.New("network.egress pool size and idle timeout must be non-negative")
+	}
+
+	mcpTransport := strings.ToLower(strings.TrimSpace(c.Network.MCP.Transport))
+	if !slices.Contains([]string{"", "http_sse", "http", "stdio"}, mcpTransport) {
+		return fmt.Errorf("invalid network.mcp.transport %q (must be http_sse, http, or stdio)", c.Network.MCP.Transport)
+	}
+	if c.Network.MCP.MaxRPCBatchSize < 0 {
+		return errors.New("network.mcp.max_rpc_batch_size must be non-negative")
+	}
+	for prefix, target := range c.Network.MCP.Routes {
+		if !strings.HasPrefix(strings.TrimSpace(prefix), "/") || strings.TrimSpace(target) == "" {
+			return fmt.Errorf("invalid network.mcp.routes entry %q -> %q (route prefix must start with '/' and target must be non-empty)", prefix, target)
+		}
+	}
+
+	if c.Whitelist.CircuitBreaker.MaxIdenticalToolCalls < 0 ||
+		c.Whitelist.CircuitBreaker.WindowSeconds < 0 ||
+		c.Whitelist.CircuitBreaker.MaxTokensPerSession < 0 {
+		return errors.New("whitelist.circuit_breaker limits must be non-negative")
+	}
+
+	if c.Guards.Deobfuscation.MaxDecodeDepth < 0 || c.Guards.Deobfuscation.MaxDecodeDepth > 16 {
+		return fmt.Errorf("invalid guards.deobfuscation.max_decode_depth %d (must be between 0 and 16)", c.Guards.Deobfuscation.MaxDecodeDepth)
+	}
+	if c.Guards.PIIVault.TTLSeconds < 0 {
+		return errors.New("guards.pii_vault.ttl_seconds must be non-negative")
+	}
+	if c.Guards.OutputSanitizer.SlidingWindowRunes < 0 {
+		return errors.New("guards.output_sanitizer.sliding_window_runes must be non-negative")
+	}
+
+	// Compile-check all user-provided RE2 patterns upfront so invalid patterns fail check/startup/hot-reload
+	for i, pat := range c.Guards.PromptInjection.CustomPatterns {
+		if trimmed := strings.TrimSpace(pat); trimmed != "" {
+			if _, err := regexp.Compile(trimmed); err != nil {
+				return fmt.Errorf("invalid guards.prompt_injection.custom_patterns[%d]: %w", i, err)
+			}
+		}
+	}
+	for i, cp := range c.Guards.PIIVault.CustomPatterns {
+		if !cp.IsEnabled() && strings.TrimSpace(cp.Regex) == "" {
+			continue
+		}
+		if strings.TrimSpace(cp.Name) == "" {
+			return fmt.Errorf("guards.pii_vault.custom_patterns[%d].name is required", i)
+		}
+		if strings.TrimSpace(cp.Regex) == "" {
+			return fmt.Errorf("guards.pii_vault.custom_patterns[%d].regex is required", i)
+		}
+		if _, err := regexp.Compile(cp.Regex); err != nil {
+			return fmt.Errorf("invalid guards.pii_vault.custom_patterns[%d].regex (%s): %w", i, cp.Name, err)
+		}
+	}
+	overrideChecks := []struct {
+		field string
+		expr  string
+	}{
+		{"cpf", c.Guards.PIIVault.PatternOverrides.CPF},
+		{"cnpj", c.Guards.PIIVault.PatternOverrides.CNPJ},
+		{"credit_card", c.Guards.PIIVault.PatternOverrides.CreditCard},
+		{"phone", c.Guards.PIIVault.PatternOverrides.Phone},
+		{"email", c.Guards.PIIVault.PatternOverrides.Email},
+		{"aws_keys", c.Guards.PIIVault.PatternOverrides.AWSKeys},
+		{"api_secrets", c.Guards.PIIVault.PatternOverrides.APISecrets},
+		{"jwt_tokens", c.Guards.PIIVault.PatternOverrides.JWTTokens},
+		{"private_keys", c.Guards.PIIVault.PatternOverrides.PrivateKeys},
+	}
+	for _, oc := range overrideChecks {
+		if trimmed := strings.TrimSpace(oc.expr); trimmed != "" {
+			if _, err := regexp.Compile(trimmed); err != nil {
+				return fmt.Errorf("invalid guards.pii_vault.pattern_overrides.%s: %w", oc.field, err)
+			}
+		}
+	}
+
+	driver := strings.ToLower(strings.TrimSpace(c.Extensions.StateStore.Driver))
+	if !slices.Contains([]string{"", "memory", "redis", "valkey"}, driver) {
+		return fmt.Errorf("invalid extensions.state_store.driver %q (must be memory, redis, or valkey)", c.Extensions.StateStore.Driver)
+	}
+	if driver == "redis" || driver == "valkey" {
 		if strings.TrimSpace(c.Extensions.StateStore.AESGCMKeyEnv) == "" {
 			return errors.New("extensions.state_store: driver 'redis' requires aes_gcm_key_env pointing to an environment variable with a shared encryption key")
 		}
@@ -459,5 +596,32 @@ func (c *Config) Validate() error {
 			return errors.New("extensions.state_store: driver 'redis' requires redis_url")
 		}
 	}
+
+	if c.Extensions.WasmPlugins.MaxExecutionTimeMs < 0 {
+		return errors.New("extensions.wasm_plugins.max_execution_time_ms must be non-negative")
+	}
+	for i, mod := range c.Extensions.WasmPlugins.Modules {
+		onTimeout := strings.ToLower(strings.TrimSpace(mod.OnTimeout))
+		if !slices.Contains([]string{"", "fail_open"}, onTimeout) {
+			return fmt.Errorf("invalid extensions.wasm_plugins.modules[%d].on_timeout %q (supported policy: fail_open)", i, mod.OnTimeout)
+		}
+	}
+
+	logFmt := strings.ToLower(strings.TrimSpace(c.Telemetry.Logging.Format))
+	if !slices.Contains([]string{"", "json", "text"}, logFmt) {
+		return fmt.Errorf("invalid telemetry.logging.format %q (must be json or text)", c.Telemetry.Logging.Format)
+	}
+	logLvl := strings.ToLower(strings.TrimSpace(c.Telemetry.Logging.Level))
+	if !slices.Contains([]string{"", "debug", "info", "warn", "error"}, logLvl) {
+		return fmt.Errorf("invalid telemetry.logging.level %q (must be debug, info, warn, or error)", c.Telemetry.Logging.Level)
+	}
+	for i, pat := range c.Telemetry.Logging.CustomPatterns {
+		if trimmed := strings.TrimSpace(pat); trimmed != "" {
+			if _, err := regexp.Compile(trimmed); err != nil {
+				return fmt.Errorf("invalid telemetry.logging.custom_patterns[%d]: %w", i, err)
+			}
+		}
+	}
+
 	return nil
 }

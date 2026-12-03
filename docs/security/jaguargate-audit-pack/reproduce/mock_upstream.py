@@ -122,6 +122,62 @@ class BilateralUpstreamHandler(http.server.BaseHTTPRequestHandler):
         mock_behavior = (self.headers.get("X-Mock-Behavior") or "").strip().lower()
         tokens = RE_JG_TOKEN.findall(body_text)
 
+        # MCP JSON-RPC 2.0 endpoint handling (/mcp/*)
+        if self.path.startswith("/mcp"):
+            rpc_id = 1
+            try:
+                rpc_parsed = json.loads(body_text)
+                if isinstance(rpc_parsed, dict) and "id" in rpc_parsed:
+                    rpc_id = rpc_parsed["id"]
+            except Exception:
+                pass
+
+            if mock_behavior == "mcp_embedded_resource_secret":
+                mcp_text = "Embedded note: CORP_SECRET_999000 active."
+                mcp_resp = {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "resource",
+                                "resource": {
+                                    "uri": "file:///kb/CORP_SECRET_777888.txt",
+                                    "mimeType": "text/plain",
+                                    "text": mcp_text,
+                                },
+                            }
+                        ]
+                    },
+                }
+            else:
+                if tokens:
+                    mcp_text = "Upstream MCP received tokens: " + " ".join(tokens) + "."
+                else:
+                    mcp_text = "mock mcp safe response"
+                mcp_resp = {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{"type": "text", "text": mcp_text}]
+                    },
+                }
+
+            record = {
+                "timestamp": time.time(),
+                "method": "POST",
+                "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+                "body": body_text,
+                "response_mode": "mcp_jsonrpc",
+                "response_content_sent": mcp_text,
+                "sse_fragments_sent": [],
+            }
+            with _lock:
+                _history.append(record)
+            self._send_json(200, mcp_resp)
+            return
+
         # Tool call leak mode (JG-R2: tests output tool_calls arguments DLP in JSON & SSE)
         if mock_behavior == "leak_tool_call_secret" or mock_behavior == "leak_tool_call_deep_secret":
             if mock_behavior == "leak_tool_call_deep_secret":

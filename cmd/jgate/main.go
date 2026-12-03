@@ -45,6 +45,9 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(config.T(activeLang, config.MsgConfigValid, cfg.Core.Mode, cfg.Core.Preset, cfg.Network.Egress.UpstreamURL))
+		for _, w := range cfg.Warnings() {
+			fmt.Fprintln(os.Stderr, "[WARN] "+w)
+		}
 
 	case "doctor":
 		runDoctor(*cfgPath, *langFlag)
