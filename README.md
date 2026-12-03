@@ -291,6 +291,14 @@ JaguarGate outputs all CLI tables and logs in **English (`en`)** by default for 
 | **Ollama** | HTTP (`:4010`), UDS (Zero-Latency) | Structural (`message.content`, top-level `response`) | SSE & NDJSON (`message.content`, `response`, `message.tool_calls`) | Native `message.tool_calls` validated against Whitelist & domain policy |
 | **MCP (Model Context Protocol)** | Stdio & HTTP/SSE (JSON-RPC 2.0) | Structural (`result.content`, `result.structuredContent`, `resources/read`) | — | Recursive traversal, depth $\le 8$ cap with redaction, and HTTP 403 hard-block |
 
+### Known Operational Limits
+
+- **SSE streaming (`n > 1`):** Streaming inspection processes 1 `choice` per SSE stream; `n > 1` independent parallel choice streams are not supported.
+- **Multimodal hygiene:** Validates magic bytes/MIME and strips EXIF/XMP metadata for JPEG/PNG; **WebP and PDF** undergo MIME/magic-byte validation only, without metadata stripping.
+- **Wasm sandbox:** Custom Wasm filters always execute in `fail_open` mode.
+- **Token budget heuristic:** `max_tokens_per_session` uses a fast `bytes/4` estimate rather than provider-exact tokenization.
+- **Pilot scope:** The validated corporate pilot ([PILOT_USE_CASES_PT.md](docs/pilot/PILOT_USE_CASES_PT.md)) covers HTTP/SSE LLM traffic and MCP JSON-RPC 2.0 over HTTP/SSE; gRPC (`:4011`) and MCP `stdio` are outside the pilot validation scope.
+
 ---
 
 ## 📊 OWASP LLM & Agentic Top 10 Defense-in-Depth Coverage

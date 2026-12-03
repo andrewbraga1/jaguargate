@@ -291,6 +291,14 @@ O JaguarGate exibe todas as tabelas e saídas de CLI em **Inglês (`en`)** por p
 | **Ollama** | HTTP (`:4010`), UDS (Latência Zero) | Total (`message.content`, `response`) | Total (`message.content`, `response`) | Total (`tool_calls` validados na Whitelist) |
 | **MCP (Model Context Protocol)** | Stdio & HTTP/SSE (JSON-RPC 2.0) | Total (`result.content`, `resources/read`) | — | Total (Varredura recursiva & teto profundidade $\le 8$) |
 
+### Limites Operacionais Conhecidos
+
+- **Streaming SSE (`n > 1`):** A inspeção em streaming processa 1 `choice` por stream SSE; múltiplos streams independentes (`n > 1`) não são suportados.
+- **Higiene multimodal:** Valida magic bytes/MIME e remove metadados EXIF/XMP em JPEG/PNG; **WebP e PDF** passam apenas por validação de MIME/magic bytes, sem remoção de metadados.
+- **Sandbox Wasm:** Filtros Wasm customizados operam sempre em modo `fail_open`.
+- **Orçamento de tokens:** `max_tokens_per_session` usa estimativa rápida por `bytes/4`, não tokenização exata de faturamento do provedor.
+- **Escopo do piloto:** O piloto corporativo validado ([PILOT_USE_CASES_PT.md](docs/pilot/PILOT_USE_CASES_PT.md)) cobre tráfego HTTP/SSE de LLMs e MCP JSON-RPC 2.0 sobre HTTP/SSE; gRPC (`:4011`) e MCP `stdio` estão fora do escopo validado do piloto.
+
 ---
 
 ## 📊 Cobertura OWASP Top 10 (Defense-in-Depth)
