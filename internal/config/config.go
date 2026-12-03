@@ -370,7 +370,7 @@ func DefaultConfig() Config {
 				Level:                "info",
 				ZeroTrustPrompts:     true,
 				ZeroTrustRedaction:   true,
-				RedactionPlaceholder: "***[JG-REDACTED]***",
+				RedactionPlaceholder: PlaceholderRedacted,
 			},
 			WarningFlags: WarningFlagsConfig{
 				EmitHTTPHeaders:          true,
@@ -453,19 +453,23 @@ func (c *Config) ApplyPreset() {
 		c.Telemetry.Logging.ZeroTrustRedaction = true
 	}
 	if c.Telemetry.Logging.RedactionPlaceholder == "" {
-		c.Telemetry.Logging.RedactionPlaceholder = "***[JG-REDACTED]***"
+		c.Telemetry.Logging.RedactionPlaceholder = PlaceholderRedacted
 	}
 }
 
-// Warnings returns non-fatal configuration advisories (e.g. policies that will deny all traffic of a class).
+// Warnings returns non-fatal configuration advisories localized for c.Core.Language.
 func (c *Config) Warnings() []string {
+	return c.WarningsForLanguage(c.Core.Language)
+}
+
+// WarningsForLanguage returns non-fatal configuration advisories in the requested language.
+func (c *Config) WarningsForLanguage(lang string) []string {
 	var w []string
 	if c.Network.MCP.Enabled && c.IsMCPServerRestricted() && len(c.Whitelist.AllowedMCPServers) == 0 {
-		w = append(w, "whitelist.allowed_mcp_servers is empty while MCP inspection is enabled: every MCP JSON-RPC request will be denied (JG-CFG-102). "+
-			"List the allowed servers, bind routes via network.mcp.routes/server_id, or set [\"*\"] to allow any configured destination.")
+		w = append(w, T(lang, MsgWarnEmptyMCPAllowlist))
 	}
 	if c.Network.MCP.TrustClientServerHeader {
-		w = append(w, "network.mcp.trust_client_server_header=true: X-MCP-Server is client-controlled; enable only behind a trusted edge that sets it.")
+		w = append(w, T(lang, MsgWarnTrustClientMCPHeader))
 	}
 	return w
 }

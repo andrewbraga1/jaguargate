@@ -13,7 +13,10 @@ import (
 	"github.com/andrewbraga1/jaguargate/internal/config"
 )
 
-const maxCircuitBreakerEntries = 16384
+const (
+	maxCircuitBreakerEntries = 16384
+	defaultBreakerWindow     = 2 * time.Minute
+)
 
 type loopCounter struct {
 	count     int
@@ -53,7 +56,7 @@ func (cb *CircuitBreaker) CheckAndTrackTokens(sessionID string, payloadBytes int
 	estimatedTokens := max(1, payloadBytes/4)
 	window := time.Duration(cfg.WindowSeconds) * time.Second
 	if window <= 0 {
-		window = 2 * time.Minute
+		window = defaultBreakerWindow
 	}
 
 	now := time.Now()
@@ -107,7 +110,7 @@ func (cb *CircuitBreaker) CheckToolCallLoop(sessionID, toolName, rawArgs string,
 
 	window := time.Duration(cfg.WindowSeconds) * time.Second
 	if window <= 0 {
-		window = 2 * time.Minute
+		window = defaultBreakerWindow
 	}
 
 	hashKey := computeToolCallFingerprint(sessionID, toolName, rawArgs)

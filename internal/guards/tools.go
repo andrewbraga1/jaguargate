@@ -273,12 +273,12 @@ func (e *Engine) sanitizeOutputJSONValue(val any, sessionID, canaryToken string,
 		if cfg.Core.Mode == "hard_block" {
 			out.Severity = "INTRUSION_ALERT"
 			if !isShadow {
-				return "[JG-DEPTH-EXCEEDED-REDACTED]", true
+				return config.PlaceholderDepthExceeded, true
 			}
 			return val, false
 		}
 		if !isShadow {
-			return "[JG-DEPTH-EXCEEDED-REDACTED]", true
+			return config.PlaceholderDepthExceeded, true
 		}
 		return val, false
 	}
@@ -438,7 +438,6 @@ func (e *Engine) SanitizeOutputJSON(body []byte, inboundRes InspectionResult, cf
 	}
 
 	isShadow := cfg.Core.Mode == "shadow"
-	isPT := isPortuguese(cfg.Core.Language)
 	modified := false
 
 	// Inspect OpenAI / LiteLLM / vLLM "choices" array
@@ -501,11 +500,7 @@ func (e *Engine) SanitizeOutputJSON(body []byte, inboundRes InspectionResult, cf
 								chMap["finish_reason"] = "stop"
 							}
 							if msgMap["content"] == nil || msgMap["content"] == "" {
-								if isPT {
-									msgMap["content"] = "[JaguarGate: Chamada de ferramenta não autorizada omitida pela política (JG-CFG-101)]"
-								} else {
-									msgMap["content"] = "[JaguarGate: Unauthorized tool call omitted by policy (JG-CFG-101)]"
-								}
+								msgMap["content"] = config.T(cfg.Core.Language, config.MsgUnauthorizedToolOmit)
 							}
 						}
 					}
@@ -636,14 +631,8 @@ func (e *Engine) SanitizeOutputJSON(body []byte, inboundRes InspectionResult, cf
 						out.addOutputCode("JG-CFG-101")
 						if !isShadow {
 							blockMap["name"] = "unauthorized_tool_omitted"
-							if isPT {
-								blockMap["input"] = map[string]any{
-									"error": "JaguarGate: Chamada de ferramenta não autorizada omitida pela política (JG-CFG-101)",
-								}
-							} else {
-								blockMap["input"] = map[string]any{
-									"error": "JaguarGate: Unauthorized tool call omitted by policy (JG-CFG-101)",
-								}
+							blockMap["input"] = map[string]any{
+								"error": config.T(cfg.Core.Language, config.MsgUnauthorizedToolError),
 							}
 							modified = true
 						}
@@ -849,7 +838,7 @@ func SanitizeDomainsInText(input string, allowedDomains []string, isShadow bool)
 			if isShadow {
 				return foundURL
 			}
-			return "https://blocked.jaguargate.local/restricted"
+			return config.BlockedDomainSentinelURL
 		}
 		return foundURL
 	})

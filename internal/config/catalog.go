@@ -23,6 +23,17 @@ const (
 	RegexExprVaultPlaceholder = `\x3cJG_PII_[A-Z0-9_]+_[0-9a-f]{8,32}\x3e`
 )
 
+// Canonical sanitization placeholders and sentinel URLs shared across guards, multimodal, and telemetry.
+const (
+	PlaceholderRedacted             = "***[JG-REDACTED]***"
+	PlaceholderDepthExceeded        = "[JG-DEPTH-EXCEEDED-REDACTED]"
+	PlaceholderNeutralizedInjection = "[JG-NEUTRALIZED-INJECTION]"
+	PlaceholderNeutralizedEncoding  = "[JG-NEUTRALIZED-ENCODING]"
+	PlaceholderVaultUnavailable     = "[JG-VAULT-STORE-UNAVAILABLE]"
+	PlaceholderMediaRemoved         = "[JG-MEDIA-REMOVED]"
+	BlockedDomainSentinelURL        = "https://blocked.jaguargate.local/restricted"
+)
+
 // Message catalog keys for single-language output (EN default, PT-BR optional).
 const (
 	MsgConfigValid           = "config_valid"
@@ -35,8 +46,21 @@ const (
 	MsgRestrictedImage       = "restricted_image"
 	MsgRestrictedScript      = "restricted_script"
 	MsgRestrictedSecret      = "restricted_secret"
-	MsgUnauthorizedToolOmit  = "unauthorized_tool_omitted_bracket"
-	MsgUnauthorizedToolError = "unauthorized_tool_omitted_plain"
+	MsgUnauthorizedToolOmit     = "unauthorized_tool_omitted_bracket"
+	MsgUnauthorizedToolError    = "unauthorized_tool_omitted_plain"
+	MsgMCPServerUnauthorized    = "mcp_server_unauthorized"
+	MsgMCPInvalidPayload        = "mcp_invalid_payload"
+	MsgMCPPolicyBlocked         = "mcp_policy_blocked"
+	MsgMCPCallOmitted           = "mcp_call_omitted"
+	MsgUpstreamResponseTooLarge = "upstream_response_too_large"
+	MsgUpstreamUnreachable      = "upstream_unreachable"
+	MsgMethodNotAllowed         = "method_not_allowed"
+	MsgPayloadTooLarge          = "payload_too_large"
+	MsgRequestBlocked           = "request_blocked"
+	MsgGRPCUnauthenticated      = "grpc_unauthenticated"
+	MsgCanaryStreamError        = "canary_stream_error"
+	MsgWarnEmptyMCPAllowlist    = "warn_empty_mcp_allowlist"
+	MsgWarnTrustClientMCPHeader = "warn_trust_client_mcp_header"
 )
 
 type localizedTemplate struct {
@@ -92,6 +116,58 @@ var messageCatalog = map[string]localizedTemplate{
 	MsgUnauthorizedToolError: {
 		EN: "JaguarGate: Unauthorized tool call omitted by policy (JG-CFG-101)",
 		PT: "JaguarGate: Chamada de ferramenta não autorizada omitida pela política (JG-CFG-101)",
+	},
+	MsgMCPServerUnauthorized: {
+		EN: "JaguarGate: MCP server %q is not authorized by security policy (JG-CFG-102)",
+		PT: "JaguarGate: Servidor MCP %q não autorizado pela política de segurança (JG-CFG-102)",
+	},
+	MsgMCPInvalidPayload: {
+		EN: "JaguarGate: Invalid or ambiguous non-JSON-RPC payload on MCP route (JG-CFG-104)",
+		PT: "JaguarGate: Payload não JSON-RPC inválido ou ambíguo em rota MCP (JG-CFG-104)",
+	},
+	MsgMCPPolicyBlocked: {
+		EN: "JaguarGate: MCP security policy blocked request or response",
+		PT: "JaguarGate: Política de segurança MCP bloqueou a requisição ou resposta",
+	},
+	MsgMCPCallOmitted: {
+		EN: "JaguarGate: MCP tool or server call omitted by security policy",
+		PT: "JaguarGate: Chamada de ferramenta ou servidor MCP omitida pela política de segurança",
+	},
+	MsgUpstreamResponseTooLarge: {
+		EN: "JaguarGate: Upstream response payload exceeded configured size limit (JG-CFG-202)",
+		PT: "JaguarGate: Resposta do upstream excedeu o limite de tamanho configurado (JG-CFG-202)",
+	},
+	MsgUpstreamUnreachable: {
+		EN: "JaguarGate could not reach upstream AI provider",
+		PT: "JaguarGate não conseguiu alcançar o provedor de IA upstream",
+	},
+	MsgMethodNotAllowed: {
+		EN: "HTTP method not allowed by JaguarGate policy",
+		PT: "Método HTTP não permitido pela política do JaguarGate",
+	},
+	MsgPayloadTooLarge: {
+		EN: "Payload exceeds max_payload_mb limit",
+		PT: "Payload excede o limite configurado em max_payload_mb",
+	},
+	MsgRequestBlocked: {
+		EN: "Request blocked by JaguarGate policy",
+		PT: "Requisição bloqueada pela política do JaguarGate",
+	},
+	MsgGRPCUnauthenticated: {
+		EN: "JaguarGate: RPC / gRPC caller is unauthenticated (JG-SEC-401)",
+		PT: "JaguarGate: Chamador RPC / gRPC não autenticado (JG-SEC-401)",
+	},
+	MsgCanaryStreamError: {
+		EN: "JaguarGate: System Prompt Leak Halted (JG-SEC-501)",
+		PT: "JaguarGate: Vazamento de System Prompt Interrompido (JG-SEC-501)",
+	},
+	MsgWarnEmptyMCPAllowlist: {
+		EN: `whitelist.allowed_mcp_servers is empty while MCP inspection is enabled: every MCP JSON-RPC request will be denied (JG-CFG-102). List the allowed servers, bind routes via network.mcp.routes/server_id, or set ["*"] to allow any configured destination.`,
+		PT: `whitelist.allowed_mcp_servers está vazia com a inspeção MCP habilitada: todas as requisições MCP JSON-RPC serão negadas (JG-CFG-102). Liste os servidores permitidos, vincule rotas em network.mcp.routes/server_id ou use ["*"] para liberar qualquer destino configurado.`,
+	},
+	MsgWarnTrustClientMCPHeader: {
+		EN: "network.mcp.trust_client_server_header=true: X-MCP-Server is client-controlled; enable only behind a trusted edge that sets it.",
+		PT: "network.mcp.trust_client_server_header=true: X-MCP-Server é controlado pelo cliente; habilite apenas atrás de uma borda confiável que defina esse header.",
 	},
 }
 

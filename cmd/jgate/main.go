@@ -19,7 +19,10 @@ import (
 	"github.com/andrewbraga1/jaguargate/internal/transport"
 )
 
-const Version = "v1.0.4"
+const (
+	Version            = "v1.0.4"
+	doctorProbeTimeout = 300 * time.Millisecond
+)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -45,7 +48,7 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(config.T(activeLang, config.MsgConfigValid, cfg.Core.Mode, cfg.Core.Preset, cfg.Network.Egress.UpstreamURL))
-		for _, w := range cfg.Warnings() {
+		for _, w := range cfg.WarningsForLanguage(activeLang) {
 			fmt.Fprintln(os.Stderr, "[WARN] "+w)
 		}
 
@@ -274,7 +277,7 @@ func checkTCPReachability(rawURL string) bool {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), doctorProbeTimeout)
 	defer cancel()
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", target)
@@ -289,7 +292,7 @@ func checkUnixReachability(sockPath string) bool {
 	if sockPath == "" {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), doctorProbeTimeout)
 	defer cancel()
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", sockPath)

@@ -34,7 +34,38 @@ type MCPRequestContext struct {
 	ClientHeaderServer   string
 	DirectServerOverride string
 	FromHTTPGateway      bool
+	ForceMCPRoute        bool
 	IsResponse           bool
+}
+
+const JSONRPCInvalidRequestCode = -32600
+
+// BuildJSONRPCErrorObject constructs a structured JSON-RPC 2.0 error envelope map.
+func BuildJSONRPCErrorObject(id any, code int, message string, data []string) map[string]any {
+	errObj := map[string]any{
+		"code":    code,
+		"message": message,
+	}
+	if len(data) > 0 {
+		errObj["data"] = data
+	}
+	env := map[string]any{
+		"jsonrpc": "2.0",
+		"error":   errObj,
+	}
+	if id != nil {
+		env["id"] = id
+	}
+	return env
+}
+
+// BuildJSONRPCErrorPayload serializes a structured JSON-RPC 2.0 error response without raw string templates.
+func BuildJSONRPCErrorPayload(id any, code int, message string, data []string) []byte {
+	b, err := marshalUnescaped(BuildJSONRPCErrorObject(id, code, message, data))
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // Inspector enforces JaguarGate guardrails over Model Context Protocol (MCP) JSON-RPC 2.0 traffic.
@@ -78,9 +109,11 @@ func NewInspector(engine *guards.Engine, breaker *state.CircuitBreaker) *Inspect
 	}
 }
 
-// IsJSONRPCPayload structurally validates whether a JSON body is a genuine JSON-RPC 2.0
-// single envelope or homogeneous batch array. Nested "jsonrpc" fields inside LLM messages/metadata
-// or polyglot objects carrying LLM keys ("messages", "prompt", "choices", "system") return false.
+// IsJSONRPCPayload structurally validates whether a JSON body is a JSON-RPC 2.0 single envelope
+// or a batch array containing at least one JSON-RPC 2.0 object. Nested "jsonrpc" fields inside
+// LLM metadata/messages do NOT satisfy top-level JSON-RPC 2.0 structure and return false.
+// Polyglot objects carrying both top-level JSON-RPC 2.0 fields and extra LLM keys (e.g. "messages": [])
+// still return true so MCP server/tool authorization cannot be bypassed by appending LLM fields.
 func IsJSONRPCPayload(body []byte) bool {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) < 10 {
@@ -106,12 +139,29 @@ func IsJSONRPCPayload(body []byte) bool {
 		return false
 	}
 	for _, elem := range batch {
-		elemMap, ok := elem.(map[string]any)
-		if !ok || !isValidJSONRPCEnvelopeObject(elemMap) {
-			return false
+		if elemMap, ok := elem.(map[string]any); ok && isValidJSONRPCEnvelopeObject(elemMap) {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+// IsMCPRoutePath reports whether the HTTP path belongs to an operator-configured MCP route
+// (network.mcp.routes) or the standard /mcp prefix.
+func IsMCPRoutePath(routePath string, cfg *config.Config) bool {
+	p := strings.TrimSpace(routePath)
+	if p == "" {
+		return false
+	}
+	if cfg != nil {
+		for prefix := range cfg.Network.MCP.Routes {
+			cleanPrefix := strings.TrimSpace(prefix)
+			if cleanPrefix != "" && routeMatchesPrefix(p, cleanPrefix) {
+				return true
+			}
+		}
+	}
+	return routeMatchesPrefix(strings.ToLower(p), "/mcp")
 }
 
 func isValidJSONRPCEnvelopeObject(obj map[string]any) bool {
@@ -121,13 +171,6 @@ func isValidJSONRPCEnvelopeObject(obj map[string]any) bool {
 	ver, ok := obj["jsonrpc"].(string)
 	if !ok || ver != "2.0" {
 		return false
-	}
-
-	// Reject polyglot payloads mixing LLM chat/completion fields with JSON-RPC headers
-	for _, llmKey := range []string{"messages", "prompt", "choices", "system"} {
-		if _, exists := obj[llmKey]; exists {
-			return false
-		}
 	}
 
 	if idVal, hasID := obj["id"]; hasID && idVal != nil {
@@ -264,7 +307,7 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 		Severity:     "NONE",
 	}
 
-	if cfg == nil || !cfg.Network.MCP.Enabled || len(body) == 0 {
+	if cfg == nil || !cfg.Network.MCP.Enabled || (len(body) == 0 && !reqCtx.ForceMCPRoute) {
 		return res
 	}
 
@@ -277,12 +320,13 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 	trustedIDs, boundTarget := ResolveMCPTargetIdentities(reqCtx.RoutePath, cfg)
 
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 && !reqCtx.ForceMCPRoute {
 		return res
 	}
 
 	// 1. Validate MCP Target Server Whitelist (JG-CFG-102) fail-closed whenever "*" is absent
-	if !reqCtx.IsResponse && payloadContainsRPCRequest(trimmed) && cfg.IsMCPServerRestricted() {
+	// Bound to route regardless of body classification when ForceMCPRoute is true.
+	if !reqCtx.IsResponse && cfg.IsMCPServerRestricted() && (reqCtx.ForceMCPRoute || payloadContainsRPCRequest(trimmed)) {
 		serverAllowed, deniedLabel := evaluateServerAuthorization(reqCtx, trustedIDs, boundTarget, cfg)
 		if !serverAllowed {
 			res.ServerDenied = true
@@ -291,16 +335,41 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 				res.Status = "BLOCKED"
 				res.Blocked = true
 				res.Severity = "INTRUSION_ALERT"
-				errPayload := fmt.Appendf(nil, `{"jsonrpc":"2.0","error":{"code":-32600,"message":"JaguarGate: MCP server %q is not authorized by security policy (JG-CFG-102)"}}`, deniedLabel)
-				res.ModifiedBody = errPayload
+				res.ModifiedBody = BuildJSONRPCErrorPayload(
+					nil,
+					JSONRPCInvalidRequestCode,
+					config.T(cfg.Core.Language, config.MsgMCPServerUnauthorized, deniedLabel),
+					res.Codes,
+				)
 				return res
 			}
 		}
 	}
 
-	// 2. JSON-RPC Batch Array ([{...}, {...}])
+	// 1b. On an explicit MCP route, non-JSON-RPC / invalid bodies must NOT degrade to LLM parser
+	if !reqCtx.IsResponse && reqCtx.ForceMCPRoute && !IsJSONRPCPayload(trimmed) {
+		res.addCode("JG-CFG-104", true)
+		subRes := ins.engine.InspectJSONPayloadWithSession(trimmed, sessionID, cfg)
+		ins.mergeEngineResult(&res, subRes)
+		if !isShadow {
+			res.Status = "BLOCKED"
+			res.Blocked = true
+			res.Severity = "INTRUSION_ALERT"
+			res.ModifiedBody = BuildJSONRPCErrorPayload(
+				nil,
+				JSONRPCInvalidRequestCode,
+				config.T(cfg.Core.Language, config.MsgMCPInvalidPayload),
+				res.Codes,
+			)
+			return res
+		}
+		res.finalize(cfg.Core.Mode)
+		return res
+	}
+
+	// 2. JSON-RPC Batch Array ([{...}, {...}]) — supports heterogeneous mixed batches without bypass
 	if trimmed[0] == '[' {
-		var batch []map[string]any
+		var batch []any
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
 			return res
 		}
@@ -319,32 +388,47 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 			}
 		}
 
-		keptBatch := make([]map[string]any, 0, len(batch))
-		for _, item := range batch {
-			mutated, dropItem := ins.inspectSingleRPCObject(item, reqCtx, trustedIDs, boundTarget, sessionID, cfg, &res)
-			if mutated {
-				modified = true
-			}
-			if dropItem && !isShadow {
-				modified = true
+		keptBatch := make([]any, 0, len(batch))
+		for _, rawElem := range batch {
+			item, isObj := rawElem.(map[string]any)
+			if isObj && isValidJSONRPCEnvelopeObject(item) {
+				mutated, dropItem := ins.inspectSingleRPCObject(item, reqCtx, trustedIDs, boundTarget, sessionID, cfg, &res)
+				if mutated {
+					modified = true
+				}
+				if dropItem && !isShadow {
+					modified = true
+					continue
+				}
+				keptBatch = append(keptBatch, item)
 				continue
 			}
-			keptBatch = append(keptBatch, item)
+
+			// Mixed/non-JSON-RPC element inside a batch: inspect data and flag/omit in active modes
+			res.addCode("JG-CFG-104", reqCtx.ForceMCPRoute || cfg.Core.Mode == "hard_block")
+			cleanedElem, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(rawElem, nil, sessionID, cfg)
+			ins.mergeEngineResult(&res, subRes)
+			if !isShadow {
+				if reqCtx.ForceMCPRoute || cfg.Core.Mode == "hard_block" {
+					modified = true
+					continue
+				}
+				if subMod {
+					rawElem = cleanedElem
+					modified = true
+				}
+			}
+			keptBatch = append(keptBatch, rawElem)
 		}
 
 		res.finalize(cfg.Core.Mode)
 		if res.Blocked && !isShadow {
-			blockedErr := map[string]any{
-				"jsonrpc": "2.0",
-				"error": map[string]any{
-					"code":    -32600,
-					"message": "JaguarGate: MCP security policy blocked request or response",
-					"data":    res.Codes,
-				},
-			}
-			if b, err := marshalUnescaped(blockedErr); err == nil {
-				res.ModifiedBody = b
-			}
+			res.ModifiedBody = BuildJSONRPCErrorPayload(
+				nil,
+				JSONRPCInvalidRequestCode,
+				config.T(cfg.Core.Language, config.MsgMCPPolicyBlocked),
+				res.Codes,
+			)
 			return res
 		}
 		if modified && !isShadow {
@@ -363,32 +447,27 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 
 	modified, dropItem := ins.inspectSingleRPCObject(rpcObj, reqCtx, trustedIDs, boundTarget, sessionID, cfg, &res)
 	if dropItem && !isShadow {
-		rpcObj["error"] = map[string]any{
-			"code":    -32600,
-			"message": "JaguarGate: MCP tool or server call omitted by security policy",
-			"data":    res.Codes,
-		}
-		delete(rpcObj, "method")
-		delete(rpcObj, "params")
+		rpcObj = BuildJSONRPCErrorObject(
+			rpcObj["id"],
+			JSONRPCInvalidRequestCode,
+			config.T(cfg.Core.Language, config.MsgMCPCallOmitted),
+			res.Codes,
+		)
 		modified = true
 	}
 
 	res.finalize(cfg.Core.Mode)
+	if dropItem && !isShadow && cfg.Core.Mode == "hard_block" {
+		res.Status = "BLOCKED"
+		res.Blocked = true
+	}
 	if res.Blocked && !isShadow {
-		blockedErr := map[string]any{
-			"jsonrpc": "2.0",
-			"error": map[string]any{
-				"code":    -32600,
-				"message": "JaguarGate: MCP security policy blocked request or response",
-				"data":    res.Codes,
-			},
-		}
-		if idVal, hasID := rpcObj["id"]; hasID {
-			blockedErr["id"] = idVal
-		}
-		if b, err := marshalUnescaped(blockedErr); err == nil {
-			res.ModifiedBody = b
-		}
+		res.ModifiedBody = BuildJSONRPCErrorPayload(
+			rpcObj["id"],
+			JSONRPCInvalidRequestCode,
+			config.T(cfg.Core.Language, config.MsgMCPPolicyBlocked),
+			res.Codes,
+		)
 	} else if modified && !isShadow {
 		if b, err := marshalUnescaped(rpcObj); err == nil {
 			res.ModifiedBody = b
@@ -411,13 +490,15 @@ func payloadContainsRPCRequest(trimmed []byte) bool {
 		return hasMethod
 	}
 	if trimmed[0] == '[' {
-		var arr []map[string]any
+		var arr []any
 		if err := json.Unmarshal(trimmed, &arr); err != nil {
 			return false
 		}
-		for _, item := range arr {
-			if _, hasMethod := item["method"]; hasMethod {
-				return true
+		for _, elem := range arr {
+			if item, ok := elem.(map[string]any); ok {
+				if _, hasMethod := item["method"]; hasMethod {
+					return true
+				}
 			}
 		}
 	}

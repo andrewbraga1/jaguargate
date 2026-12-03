@@ -183,14 +183,14 @@ func TestGLOBAL01_JSONRPCClassificationRejectsNestedAndPolyglotPayloads(t *testi
 			want:    false,
 		},
 		{
-			name:    "polyglot_jsonrpc_and_llm_messages",
+			name:    "polyglot_jsonrpc_and_llm_messages_stays_in_mcp_path",
 			payload: `{"jsonrpc":"2.0","id":1,"method":"ping","messages":[{"role":"user","content":"CORP_SECRET_123456"}]}`,
-			want:    false,
+			want:    true,
 		},
 		{
-			name:    "mixed_batch_array_with_llm_object",
+			name:    "mixed_batch_array_with_jsonrpc_object_stays_in_mcp_path",
 			payload: `[{"jsonrpc":"2.0","id":1,"method":"ping"},{"messages":[{"role":"user","content":"CORP_SECRET_123456"}]}]`,
-			want:    false,
+			want:    true,
 		},
 		{
 			name:    "empty_json_array_with_whitespace",

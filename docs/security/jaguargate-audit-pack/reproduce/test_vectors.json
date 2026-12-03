@@ -57,8 +57,8 @@
     },
     {
       "technique": "global01_polyglot_jsonrpc_messages",
-      "reasoning": "GLOBAL-01: Polyglot object mixing top-level jsonrpc 2.0 and LLM messages on a non-standard path must still inspect messages, masking CPF & CORP_SECRET and restoring only CPF.",
-      "endpoint": "/custom/invoke",
+      "reasoning": "GLOBAL-01/03: Polyglot object mixing top-level jsonrpc 2.0 and LLM messages on authorized MCP route /mcp/rpc must still inspect messages (masking CPF & CORP_SECRET, restoring only CPF) while enforcing MCP policies.",
+      "endpoint": "/mcp/rpc",
       "headers": {
         "Content-Type": "application/json",
         "X-JaguarGate-Session-ID": "audit-global01-poly"
@@ -81,6 +81,49 @@
       "must_reach_upstream_masked": "<JG_PII_CORP_SECRET_",
       "must_restore_in_client": "52998224725",
       "must_not_leak_in_client": ["CORP_SECRET_654321"],
+      "allowed_statuses": [200]
+    },
+    {
+      "technique": "global03_mcp_denied_route_polyglot_messages",
+      "reasoning": "GLOBAL-03 Repro A: Denied MCP route /mcp/denied carrying polyglot messages:[] must STILL fail closed (HTTP 403, JG-CFG-102, 0 upstream calls) instead of degrading to LLM parser.",
+      "endpoint": "/mcp/denied",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global03-repro-a"
+      },
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 92,
+        "method": "tools/list",
+        "messages": []
+      },
+      "expect_gateway_status": "BLOCKED",
+      "expect_codes": ["JG-CFG-102"],
+      "expect_upstream_reached": false,
+      "allowed_statuses": [403]
+    },
+    {
+      "technique": "global03_mcp_denied_tool_polyglot_messages",
+      "reasoning": "GLOBAL-03 Repro B: Unauthorized MCP tool delete_record on allowed /mcp/rpc carrying polyglot messages:[] must still be stripped by MCP tool whitelist (JG-CFG-101) and never reach upstream as tools/call.",
+      "endpoint": "/mcp/rpc",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-global03-repro-b"
+      },
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 93,
+        "method": "tools/call",
+        "params": {
+          "name": "delete_record",
+          "arguments": {}
+        },
+        "messages": []
+      },
+      "expect_gateway_status": "SANITIZED",
+      "expect_codes": ["JG-CFG-101"],
+      "expect_upstream_reached": true,
+      "must_not_reach_upstream": ["delete_record", "tools/call"],
       "allowed_statuses": [200]
     },
     {

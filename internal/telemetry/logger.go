@@ -49,7 +49,7 @@ type Redactor struct {
 // NewRedactor creates a thread-safe Redactor initialized with default scrubbers plus custom rules.
 func NewRedactor(placeholder string, customPatterns []string, customFields []string) *Redactor {
 	if placeholder == "" {
-		placeholder = "***[JG-REDACTED]***"
+		placeholder = config.PlaceholderRedacted
 	}
 	r := &Redactor{
 		patterns: []*regexp.Regexp{
@@ -89,7 +89,7 @@ func NewRedactor(placeholder string, customPatterns []string, customFields []str
 	return r
 }
 
-var defaultRedactor = NewRedactor("***[JG-REDACTED]***", nil, nil)
+var defaultRedactor = NewRedactor(config.PlaceholderRedacted, nil, nil)
 
 // RedactString scrubs known PII and secret patterns from any string in O(n) time using default patterns.
 func RedactString(input, placeholder string) string {
@@ -156,7 +156,7 @@ func NewZeroTrustLogger(w io.Writer, levelStr string, jsonFormat bool, redact bo
 func NewZeroTrustLoggerWithConfig(w io.Writer, cfg config.LoggingConfig) *slog.Logger {
 	placeholder := cfg.RedactionPlaceholder
 	if placeholder == "" {
-		placeholder = "***[JG-REDACTED]***"
+		placeholder = config.PlaceholderRedacted
 	}
 	isRedact := cfg.ZeroTrustRedaction || cfg.ZeroTrustPrompts
 	isJSON := strings.EqualFold(cfg.Format, "json")

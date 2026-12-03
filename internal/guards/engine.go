@@ -563,7 +563,7 @@ func (e *Engine) inspectSchemaMapCtx(m map[string]any, ctx schemaWalkContext, se
 		}
 		if !isShadow {
 			for k := range m {
-				m[k] = "[JG-DEPTH-EXCEEDED-REDACTED]"
+				m[k] = config.PlaceholderDepthExceeded
 			}
 			return true
 		}
@@ -684,7 +684,7 @@ func (e *Engine) inspectSchemaSlice(s []any, sessionID string, cfg *config.Confi
 		}
 		if !isShadow {
 			for i := range s {
-				s[i] = "[JG-DEPTH-EXCEEDED-REDACTED]"
+				s[i] = config.PlaceholderDepthExceeded
 			}
 			return true
 		}
@@ -822,7 +822,7 @@ func (e *Engine) inspectMapFieldsExcluding(m map[string]any, skipKeys []string, 
 		if !isShadow {
 			for k := range m {
 				if !slices.Contains(skipKeys, k) {
-					m[k] = "[JG-DEPTH-EXCEEDED-REDACTED]"
+					m[k] = config.PlaceholderDepthExceeded
 				}
 			}
 			return true
@@ -879,7 +879,7 @@ func (e *Engine) inspectArbitraryJSONSlice(s []any, sessionID string, cfg *confi
 		if !isShadow {
 			// In balanced / sanitize_and_warn: redact uninspected deep subtree so unmasked PII/secrets never leak
 			for i := range s {
-				s[i] = "[JG-DEPTH-EXCEEDED-REDACTED]"
+				s[i] = config.PlaceholderDepthExceeded
 			}
 			return true
 		}
@@ -966,8 +966,8 @@ func (e *Engine) inspectTextSegment(sessionID, text, role string, cfg *config.Co
 		if !isShadow {
 			workingText = e.neutralizePromptInjection(workingText, cfg.Guards.PromptInjection)
 			if hiddenInjection {
-				workingText = reBase64Candidate.ReplaceAllString(workingText, "[JG-NEUTRALIZED-ENCODING]")
-				workingText = reHexCandidate.ReplaceAllString(workingText, "[JG-NEUTRALIZED-ENCODING]")
+				workingText = reBase64Candidate.ReplaceAllString(workingText, config.PlaceholderNeutralizedEncoding)
+				workingText = reHexCandidate.ReplaceAllString(workingText, config.PlaceholderNeutralizedEncoding)
 			}
 		}
 	}
@@ -1095,7 +1095,7 @@ func (e *Engine) matchesPromptInjection(text string, cfg config.PromptInjectionC
 func (e *Engine) neutralizePromptInjection(text string, cfg config.PromptInjectionConfig) string {
 	out := text
 	if cfg.Enabled {
-		out = rePromptInjection.ReplaceAllString(out, "[JG-NEUTRALIZED-INJECTION]")
+		out = rePromptInjection.ReplaceAllString(out, config.PlaceholderNeutralizedInjection)
 	}
 	for _, pat := range cfg.CustomPatterns {
 		trimmed := strings.TrimSpace(pat)
@@ -1103,7 +1103,7 @@ func (e *Engine) neutralizePromptInjection(text string, cfg config.PromptInjecti
 			continue
 		}
 		if re, err := getOrCompileRegex(trimmed); err == nil {
-			out = re.ReplaceAllString(out, "[JG-NEUTRALIZED-INJECTION]")
+			out = re.ReplaceAllString(out, config.PlaceholderNeutralizedInjection)
 		}
 	}
 	return out

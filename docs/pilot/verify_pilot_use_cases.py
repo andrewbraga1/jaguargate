@@ -293,26 +293,56 @@ def run_phase3_strict(gw_url: str, mock_url: str) -> list[str]:
         failures,
     )
 
-    # 2. Unauthorized MCP route (/mcp/shadow) blocked even with spoofed X-MCP-Server header
+    # 2. Unauthorized MCP route (/mcp/shadow) blocked — both standard and polyglot ("messages": [])
+    for payload_desc, shadow_payload in (
+        ("standard", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        ("polyglot_messages", {"jsonrpc": "2.0", "id": 92, "method": "tools/list", "messages": []}),
+    ):
+        reset_mock(mock_url)
+        deny_code, deny_hdrs, _ = send_request(
+            "POST",
+            f"{gw_url}/mcp/shadow",
+            shadow_payload,
+            {
+                "X-JaguarGate-Session-ID": f"pilot-strict-mcp-deny-{payload_desc}",
+                "X-MCP-Server": "mcp-kb-aprovado",
+            },
+        )
+        total_deny, _ = get_last_upstream(mock_url)
+        assert_true(
+            deny_code == 403 and total_deny == 0,
+            f"unauthorized MCP route ({payload_desc}) expected HTTP 403 & 0 upstream calls, got code={deny_code} calls={total_deny}",
+            failures,
+        )
+        assert_true(
+            "JG-CFG-102" in deny_hdrs.get("x-jaguargate-codes", ""),
+            f"expected JG-CFG-102 on denied MCP route ({payload_desc}), got {deny_hdrs.get('x-jaguargate-codes')!r}",
+            failures,
+        )
+
+    # 2b. Denied tool (delete_record) on allowed /mcp/kb with polyglot "messages": [] blocked pre-upstream
     reset_mock(mock_url)
-    deny_code, deny_hdrs, _ = send_request(
+    tool_deny_code, tool_deny_hdrs, _ = send_request(
         "POST",
-        f"{gw_url}/mcp/shadow",
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        f"{gw_url}/mcp/kb",
         {
-            "X-JaguarGate-Session-ID": "pilot-strict-mcp-deny",
-            "X-MCP-Server": "mcp-kb-aprovado",
+            "jsonrpc": "2.0",
+            "id": 93,
+            "method": "tools/call",
+            "params": {"name": "delete_record", "arguments": {}},
+            "messages": [],
         },
+        {"X-JaguarGate-Session-ID": "pilot-strict-mcp-tool-poly"},
     )
-    total_deny, _ = get_last_upstream(mock_url)
+    total_tool_deny, _ = get_last_upstream(mock_url)
     assert_true(
-        deny_code == 403 and total_deny == 0,
-        f"unauthorized MCP route expected HTTP 403 & 0 upstream calls, got code={deny_code} calls={total_deny}",
+        tool_deny_code == 403 and total_tool_deny == 0,
+        f"denied MCP tool polyglot expected HTTP 403 & 0 upstream calls, got code={tool_deny_code} calls={total_tool_deny}",
         failures,
     )
     assert_true(
-        "JG-CFG-102" in deny_hdrs.get("x-jaguargate-codes", ""),
-        f"expected JG-CFG-102 on denied MCP route, got {deny_hdrs.get('x-jaguargate-codes')!r}",
+        "JG-CFG-101" in tool_deny_hdrs.get("x-jaguargate-codes", ""),
+        f"expected JG-CFG-101 on denied MCP tool polyglot, got {tool_deny_hdrs.get('x-jaguargate-codes')!r}",
         failures,
     )
 

@@ -758,6 +758,150 @@ whitelist:
 	}
 }
 
+func TestGLOBAL03_PairedPolyglotMCPAuthAndToolBypassPrevented(t *testing.T) {
+	modes := []struct {
+		preset string
+		mode   string
+	}{
+		{preset: "permissive", mode: "shadow"},
+		{preset: "balanced", mode: "sanitize_and_warn"},
+		{preset: "strict", mode: "hard_block"},
+	}
+
+	for _, m := range modes {
+		t.Run(m.mode, func(t *testing.T) {
+			var upstreamHits atomic.Int32
+			var lastUpstreamBody atomic.Value
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamHits.Add(1)
+				b, _ := io.ReadAll(r.Body)
+				lastUpstreamBody.Store(string(b))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+			}))
+			defer upstream.Close()
+
+			cfgPath := filepath.Join(t.TempDir(), "jaguargate.yaml")
+			yamlContent := fmt.Sprintf(`
+core:
+  version: "1.0"
+  preset: %q
+  mode: %q
+network:
+  egress:
+    upstream_url: %q
+  mcp:
+    enabled: true
+    trust_client_server_header: false
+    routes:
+      "/mcp/kb": "mcp-kb-aprovado"
+      "/mcp/shadow": "mcp-nao-autorizado"
+guards:
+  pii_vault:
+    enabled: true
+    custom_patterns:
+      - name: "CORP_SECRET"
+        regex: 'CORP_SECRET_[0-9]+'
+        is_secret: true
+whitelist:
+  enforce_tool_whitelist: true
+  allowed_mcp_servers:
+    - "mcp-kb-aprovado"
+  allowed_tools:
+    - "search_kb"
+`, m.preset, m.mode, upstream.URL)
+			if err := os.WriteFile(cfgPath, []byte(yamlContent), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			mgr, err := config.NewManager(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = mgr.Close() }()
+
+			gw, err := NewGatewayServer(mgr, telemetry.NewZeroTrustLoggerWithConfig(io.Discard, config.LoggingConfig{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := gw.Handler()
+
+			// Repro A: Denied MCP route /mcp/shadow — control vs polyglot with messages/prompt/system/choices & non-RPC
+			reproAPayloads := []string{
+				`{"jsonrpc":"2.0","id":91,"method":"tools/list"}`,
+				`{"jsonrpc":"2.0","id":92,"method":"tools/list","messages":[]}`,
+				`{"jsonrpc":"2.0","id":93,"method":"tools/list","prompt":""}`,
+				`{"jsonrpc":"2.0","id":94,"method":"tools/list","system":"","choices":[]}`,
+				`{"messages":[{"role":"user","content":"probe"}]}`,
+			}
+			for _, body := range reproAPayloads {
+				upstreamHits.Store(0)
+				req := httptest.NewRequest(http.MethodPost, "/mcp/shadow", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+
+				if !strings.Contains(w.Header().Get("X-JaguarGate-Codes"), "JG-CFG-102") {
+					t.Fatalf("[%s] Repro A expected JG-CFG-102 for %s, got codes=%q", m.mode, body, w.Header().Get("X-JaguarGate-Codes"))
+				}
+				if m.mode == "shadow" {
+					if w.Header().Get("X-JaguarGate-Status") != "SHADOW_FLAGGED" {
+						t.Fatalf("[shadow] Repro A expected SHADOW_FLAGGED, got %q", w.Header().Get("X-JaguarGate-Status"))
+					}
+				} else {
+					if w.Code != http.StatusForbidden || upstreamHits.Load() != 0 {
+						t.Fatalf("SECURITY FAILURE (Repro A) [%s]: denied route /mcp/shadow reached upstream (code=%d hits=%d) for %s", m.mode, w.Code, upstreamHits.Load(), body)
+					}
+				}
+			}
+
+			// Repro B: Denied tool delete_record on allowed /mcp/kb — control, polyglot messages:[], and mixed batch
+			reproBPayloads := []string{
+				`{"jsonrpc":"2.0","id":93,"method":"tools/call","params":{"name":"delete_record","arguments":{}}}`,
+				`{"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"name":"delete_record","arguments":{}},"messages":[]}`,
+				`[{"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"name":"delete_record","arguments":{}}},{"messages":[{"role":"user","content":"CORP_SECRET_123456"}]}]`,
+			}
+			for _, body := range reproBPayloads {
+				upstreamHits.Store(0)
+				lastUpstreamBody.Store("")
+				req := httptest.NewRequest(http.MethodPost, "/mcp/kb", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+
+				if !strings.Contains(w.Header().Get("X-JaguarGate-Codes"), "JG-CFG-101") {
+					t.Fatalf("[%s] Repro B expected JG-CFG-101 for %s, got codes=%q", m.mode, body, w.Header().Get("X-JaguarGate-Codes"))
+				}
+				captured, _ := lastUpstreamBody.Load().(string)
+				switch m.mode {
+				case "shadow":
+					if w.Header().Get("X-JaguarGate-Status") != "SHADOW_FLAGGED" {
+						t.Fatalf("[shadow] Repro B expected SHADOW_FLAGGED, got %q", w.Header().Get("X-JaguarGate-Status"))
+					}
+				case "sanitize_and_warn":
+					if strings.Contains(captured, "delete_record") || strings.Contains(captured, "CORP_SECRET_123456") {
+						t.Fatalf("SECURITY FAILURE (Repro B) [sanitize_and_warn]: denied tool or secret reached upstream: %s", captured)
+					}
+				case "hard_block":
+					if w.Code != http.StatusForbidden || upstreamHits.Load() != 0 {
+						t.Fatalf("SECURITY FAILURE (Repro B) [hard_block]: denied tool reached upstream (code=%d hits=%d) for %s", w.Code, upstreamHits.Load(), body)
+					}
+				}
+			}
+
+			// Clean controls: authorized MCP tool + legitimate LLM metadata.jsonrpc
+			upstreamHits.Store(0)
+			reqCleanMCP := httptest.NewRequest(http.MethodPost, "/mcp/kb", strings.NewReader(`{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"search_kb","arguments":{"q":"ok"}}}`))
+			reqCleanMCP.Header.Set("Content-Type", "application/json")
+			wCleanMCP := httptest.NewRecorder()
+			handler.ServeHTTP(wCleanMCP, reqCleanMCP)
+			if wCleanMCP.Code != http.StatusOK || wCleanMCP.Header().Get("X-JaguarGate-Status") != "CLEAN" || upstreamHits.Load() != 1 {
+				t.Fatalf("[%s] clean MCP control failed: code=%d status=%q hits=%d", m.mode, wCleanMCP.Code, wCleanMCP.Header().Get("X-JaguarGate-Status"), upstreamHits.Load())
+			}
+		})
+	}
+}
+
 func TestGLOBAL04_And_GLOBAL05_TwoReplicaGatewayRedisFailClosedAndExactTTL(t *testing.T) {
 	t.Setenv("JG_GW_REDIS_KEY", "production-grade-shared-aes-256-gcm-key")
 

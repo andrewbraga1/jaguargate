@@ -22,7 +22,12 @@ import (
 	"github.com/andrewbraga1/jaguargate/internal/config"
 )
 
-const maxL1Entries = 16384
+const (
+	maxL1Entries    = 16384
+	defaultStoreTTL = 5 * time.Minute
+	maxL1CacheTTL   = 60 * time.Second
+	redisIOTimeout  = 25 * time.Millisecond
+)
 
 var (
 	ErrKeyNotFound      = errors.New("key not found or expired")
@@ -120,7 +125,7 @@ func (s *HybridStore) now() time.Time {
 // writing to L1; on L2 failure, L1 is left untouched and ErrRedisUnavailable / network error is returned.
 func (s *HybridStore) Set(key, value string, ttl time.Duration) (string, error) {
 	if ttl <= 0 {
-		ttl = 5 * time.Minute
+		ttl = defaultStoreTTL
 	}
 
 	storedVal := value
@@ -201,7 +206,7 @@ func (s *HybridStore) Get(key string) (string, string, error) {
 			dec = decrypted
 		}
 
-		l1TTL := 60 * time.Second
+		l1TTL := maxL1CacheTTL
 		if hasRemTTL && remTTL < l1TTL {
 			l1TTL = remTTL
 		}
@@ -322,7 +327,7 @@ func parseRedisURL(rawURL string) (string, string, string, bool) {
 }
 
 func (s *HybridStore) dialRedis() (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: 25 * time.Millisecond}
+	dialer := &net.Dialer{Timeout: redisIOTimeout}
 	if s.redisTLS {
 		return tls.DialWithDialer(dialer, "tcp", s.redisAddr, &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -359,7 +364,7 @@ func (s *HybridStore) redisPSetEx(key, val string, ttl time.Duration) error {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(25 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(redisIOTimeout))
 
 	reader := bufio.NewReader(conn)
 	if err := s.authRedisIfNeeded(conn, reader); err != nil {
@@ -380,7 +385,7 @@ func (s *HybridStore) redisGetWithTTL(key string) (string, time.Duration, bool, 
 		return "", 0, false, err
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(25 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(redisIOTimeout))
 
 	reader := bufio.NewReader(conn)
 	if err := s.authRedisIfNeeded(conn, reader); err != nil {

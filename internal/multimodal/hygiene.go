@@ -54,7 +54,7 @@ func SanitizeDataURI(dataURI string, cfg config.MultimodalConfig) HygieneResult 
 		}
 		if !allowed {
 			return HygieneResult{
-				CleanedDataURI: "[JG-MEDIA-REMOVED]",
+				CleanedDataURI: config.PlaceholderMediaRemoved,
 				MimeType:       mimeType,
 				ViolationCode:  "JG-SEC-403",
 				Err:            ErrDisallowedMimeType,
@@ -65,7 +65,7 @@ func SanitizeDataURI(dataURI string, cfg config.MultimodalConfig) HygieneResult 
 	rawBytes, err := base64.StdEncoding.DecodeString(b64Payload)
 	if err != nil {
 		return HygieneResult{
-			CleanedDataURI: "[JG-MEDIA-REMOVED]",
+			CleanedDataURI: config.PlaceholderMediaRemoved,
 			MimeType:       mimeType,
 			ViolationCode:  "JG-SEC-403",
 			Err:            ErrCorruptedBase64,
@@ -76,7 +76,7 @@ func SanitizeDataURI(dataURI string, cfg config.MultimodalConfig) HygieneResult 
 	if cfg.VerifyMagicBytes {
 		if !verifyMagicBytes(mimeType, rawBytes) {
 			return HygieneResult{
-				CleanedDataURI: "[JG-MEDIA-REMOVED]",
+				CleanedDataURI: config.PlaceholderMediaRemoved,
 				MimeType:       mimeType,
 				ViolationCode:  "JG-SEC-403",
 				Err:            ErrInvalidMagicBytes,

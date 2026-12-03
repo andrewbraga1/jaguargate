@@ -30,6 +30,13 @@ import (
 	"github.com/andrewbraga1/jaguargate/internal/telemetry"
 )
 
+const (
+	defaultReadHeaderTimeout    = 5 * time.Second
+	defaultIdleTimeout          = 60 * time.Second
+	defaultShutdownTimeout      = 10 * time.Second
+	defaultUpstreamProbeTimeout = 300 * time.Millisecond
+)
+
 type ctxInspectionKey struct{}
 type ctxInboundLatencyUsKey struct{}
 type ctxUpstreamStartTimeKey struct{}
@@ -200,7 +207,7 @@ func NewGatewayServer(cfgMgr *config.Manager, logger *slog.Logger) (*GatewayServ
 						resp.Header.Set("X-JaguarGate-Status", "BLOCKED")
 						resp.Header.Set("X-JaguarGate-Severity", "INTRUSION_ALERT")
 						resp.Header.Set("X-JaguarGate-Codes", "JG-CFG-202")
-						errMsg := []byte(`{"error":{"code":"upstream_response_too_large","message":"JaguarGate: Upstream response payload exceeded configured size limit (JG-CFG-202)"}}`)
+						errMsg := marshalAPIError("upstream_response_too_large", config.T(activeCfg.Core.Language, config.MsgUpstreamResponseTooLarge), "")
 						resp.Body = io.NopCloser(bytes.NewReader(errMsg))
 						resp.ContentLength = int64(len(errMsg))
 						resp.Header.Set("Content-Type", "application/json")
@@ -231,7 +238,7 @@ func NewGatewayServer(cfgMgr *config.Manager, logger *slog.Logger) (*GatewayServ
 							if len(inboundRes.Codes) > 0 {
 								resp.Header.Set("X-JaguarGate-Codes", strings.Join(inboundRes.Codes, ","))
 							}
-							blockedBody := []byte(`{"jsonrpc":"2.0","error":{"code":-32600,"message":"JaguarGate: MCP response blocked by security policy"}}`)
+							blockedBody := mcp.BuildJSONRPCErrorPayload(nil, mcp.JSONRPCInvalidRequestCode, config.T(activeCfg.Core.Language, config.MsgMCPPolicyBlocked), inboundRes.Codes)
 							if len(mcpRes.ModifiedBody) > 0 && !bytes.Equal(mcpRes.ModifiedBody, rawResp) {
 								blockedBody = mcpRes.ModifiedBody
 							}
@@ -305,7 +312,11 @@ func NewGatewayServer(cfgMgr *config.Manager, logger *slog.Logger) (*GatewayServ
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-JaguarGate-Status", "UPSTREAM_UNAVAILABLE")
 			w.WriteHeader(http.StatusBadGateway)
-			_, _ = w.Write([]byte(`{"error":{"message":"JaguarGate could not reach upstream AI provider","code":"JG-NET-502"}}`))
+			lang := ""
+			if snap := cfgMgr.Get(); snap != nil {
+				lang = snap.Core.Language
+			}
+			_, _ = w.Write(marshalAPIError("JG-NET-502", config.T(lang, config.MsgUpstreamUnreachable), ""))
 		},
 	}
 
@@ -341,15 +352,22 @@ func (s *GatewayServer) Handler() http.Handler {
 			if !reachable {
 				statusStr = "degraded"
 			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprintf(w, `{"status":%q,"version":%q,"mode":%q,"preset":%q,"upstream_reachable":%v}`,
-				statusStr, cfg.Core.Version, cfg.Core.Mode, cfg.Core.Preset, reachable)
+			writeJSONResponse(w, http.StatusOK, map[string]any{
+				"status":             statusStr,
+				"version":            cfg.Core.Version,
+				"mode":               cfg.Core.Mode,
+				"preset":             cfg.Core.Preset,
+				"upstream_reachable": reachable,
+			})
 			return
 		}
 
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `{"status":"ok","version":%q,"mode":%q,"preset":%q}`,
-			cfg.Core.Version, cfg.Core.Mode, cfg.Core.Preset)
+		writeJSONResponse(w, http.StatusOK, map[string]any{
+			"status":  "ok",
+			"version": cfg.Core.Version,
+			"mode":    cfg.Core.Mode,
+			"preset":  cfg.Core.Preset,
+		})
 	})
 
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
@@ -358,13 +376,19 @@ func (s *GatewayServer) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		if !reachable {
 			w.Header().Set("X-JaguarGate-Status", "UPSTREAM_UNAVAILABLE")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = fmt.Fprintf(w, `{"status":"not_ready","upstream_reachable":false,"upstream":%q}`, cfg.Network.Egress.UpstreamURL)
+			writeJSONResponse(w, http.StatusServiceUnavailable, map[string]any{
+				"status":             "not_ready",
+				"upstream_reachable": false,
+				"upstream":           cfg.Network.Egress.UpstreamURL,
+			})
 			return
 		}
 		w.Header().Set("X-JaguarGate-Status", "CLEAN")
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `{"status":"ready","upstream_reachable":true,"upstream":%q}`, cfg.Network.Egress.UpstreamURL)
+		writeJSONResponse(w, http.StatusOK, map[string]any{
+			"status":             "ready",
+			"upstream_reachable": true,
+			"upstream":           cfg.Network.Egress.UpstreamURL,
+		})
 	})
 
 	mux.Handle("GET /metrics", s.metrics.Handler())
@@ -372,15 +396,14 @@ func (s *GatewayServer) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		inboundStart := time.Now()
 
+		cfg := s.cfgMgr.Get()
 		if !isAllowedHTTPMethod(r.Method) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-JaguarGate-Status", "BLOCKED")
 			w.WriteHeader(http.StatusMethodNotAllowed)
-			_, _ = w.Write([]byte(`{"error":{"message":"HTTP method not allowed by JaguarGate policy","code":"JG-CFG-104"}}`))
+			_, _ = w.Write(marshalAPIError("JG-CFG-104", config.T(cfg.Core.Language, config.MsgMethodNotAllowed), ""))
 			return
 		}
-
-		cfg := s.cfgMgr.Get()
 		maxBytes := cfg.Network.Ingress.HTTP.MaxPayloadMB * 1024 * 1024
 		if maxBytes > 0 && r.Body != nil {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
@@ -400,7 +423,7 @@ func (s *GatewayServer) Handler() http.Handler {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-JaguarGate-Status", "BLOCKED")
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				_, _ = w.Write([]byte(`{"error":{"message":"Payload exceeds max_payload_mb limit","code":"JG-CFG-202"}}`))
+				_, _ = w.Write(marshalAPIError("JG-CFG-202", config.T(cfg.Core.Language, config.MsgPayloadTooLarge), ""))
 				return
 			}
 
@@ -419,13 +442,17 @@ func (s *GatewayServer) Handler() http.Handler {
 			sessionID := extractSessionID(r)
 			var res guards.InspectionResult
 
-			// Route 1: Model Context Protocol (MCP JSON-RPC 2.0) Traffic — only on non-LLM routes with validated envelope
-			if !isExplicitLLMEndpoint(r.URL.Path) && cfg.Network.MCP.Enabled && mcp.IsJSONRPCPayload(rawBody) {
+			// Route 1: Model Context Protocol (MCP JSON-RPC 2.0) Traffic
+			// Bound to MCP routes regardless of body shape (prevents MCP->LLM fallback bypass),
+			// or triggered on non-LLM routes when the payload is a JSON-RPC 2.0 envelope/batch.
+			isMCPRoute := cfg.Network.MCP.Enabled && mcp.IsMCPRoutePath(r.URL.Path, cfg)
+			if !isExplicitLLMEndpoint(r.URL.Path) && cfg.Network.MCP.Enabled && (isMCPRoute || mcp.IsJSONRPCPayload(rawBody)) {
 				mcpRes := s.mcpInspector.InspectPayloadWithContext(rawBody, mcp.MCPRequestContext{
 					SessionID:          sessionID,
 					RoutePath:          r.URL.Path,
 					ClientHeaderServer: r.Header.Get("X-MCP-Server"),
 					FromHTTPGateway:    true,
+					ForceMCPRoute:      isMCPRoute,
 				}, cfg)
 				blocked := mcpRes.Blocked || ((mcpRes.ServerDenied || mcpRes.StateFailure) && cfg.Core.Mode != "shadow")
 				status := mcpRes.Status
@@ -516,7 +543,7 @@ func (s *GatewayServer) Handler() http.Handler {
 					statusCode = http.StatusTooManyRequests
 				}
 				w.WriteHeader(statusCode)
-				_, _ = fmt.Fprintf(w, `{"error":{"message":"Request blocked by JaguarGate policy","codes":%q}}`, strings.Join(res.Codes, ","))
+				_, _ = w.Write(marshalAPIError("", config.T(cfg.Core.Language, config.MsgRequestBlocked), strings.Join(res.Codes, ",")))
 				return
 			}
 
@@ -607,10 +634,10 @@ func (s *GatewayServer) Start(ctx context.Context) error {
 		s.httpServer = &http.Server{
 			Addr:              cfg.Network.Ingress.HTTP.ListenAddr,
 			Handler:           handler,
-			ReadHeaderTimeout: 5 * time.Second,
+			ReadHeaderTimeout: defaultReadHeaderTimeout,
 			ReadTimeout:       readTimeout,
 			WriteTimeout:      writeTimeout,
-			IdleTimeout:       60 * time.Second,
+			IdleTimeout:       defaultIdleTimeout,
 		}
 		wg.Add(1)
 		go func() {
@@ -644,10 +671,10 @@ func (s *GatewayServer) Start(ctx context.Context) error {
 
 		s.udsServer = &http.Server{
 			Handler:           handler,
-			ReadHeaderTimeout: 5 * time.Second,
+			ReadHeaderTimeout: defaultReadHeaderTimeout,
 			ReadTimeout:       readTimeout,
 			WriteTimeout:      writeTimeout,
-			IdleTimeout:       60 * time.Second,
+			IdleTimeout:       defaultIdleTimeout,
 		}
 		wg.Add(1)
 		go func() {
@@ -664,10 +691,10 @@ func (s *GatewayServer) Start(ctx context.Context) error {
 		s.rpcServer = &http.Server{
 			Addr:              cfg.Network.Ingress.GRPC.ListenAddr,
 			Handler:           s.buildRPCHandler(handler, cfg.Network.Ingress.GRPC),
-			ReadHeaderTimeout: 5 * time.Second,
+			ReadHeaderTimeout: defaultReadHeaderTimeout,
 			ReadTimeout:       readTimeout,
 			WriteTimeout:      writeTimeout,
-			IdleTimeout:       60 * time.Second,
+			IdleTimeout:       defaultIdleTimeout,
 		}
 		wg.Add(1)
 		go func() {
@@ -684,10 +711,10 @@ func (s *GatewayServer) Start(ctx context.Context) error {
 		s.metricsServer = &http.Server{
 			Addr:              cfg.Telemetry.OpenTelemetry.PrometheusListen,
 			Handler:           metricsMux,
-			ReadHeaderTimeout: 5 * time.Second,
+			ReadHeaderTimeout: defaultReadHeaderTimeout,
 			ReadTimeout:       5 * time.Second,
 			WriteTimeout:      10 * time.Second,
-			IdleTimeout:       60 * time.Second,
+			IdleTimeout:       defaultIdleTimeout,
 		}
 		wg.Add(1)
 		go func() {
@@ -701,7 +728,7 @@ func (s *GatewayServer) Start(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		s.logger.Info(config.T(cfg.Core.Language, config.MsgServerShutdown))
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
 		defer cancel()
 		if s.httpServer != nil {
 			_ = s.httpServer.Shutdown(shutdownCtx)
@@ -733,7 +760,7 @@ func (s *GatewayServer) Start(ctx context.Context) error {
 
 func probeUpstream(egress config.EgressConfig) bool {
 	if egress.UpstreamUnixSocket != "" {
-		conn, err := net.DialTimeout("unix", egress.UpstreamUnixSocket, 300*time.Millisecond)
+		conn, err := net.DialTimeout("unix", egress.UpstreamUnixSocket, defaultUpstreamProbeTimeout)
 		if err != nil {
 			return false
 		}
@@ -752,12 +779,39 @@ func probeUpstream(egress config.EgressConfig) bool {
 			host += ":80"
 		}
 	}
-	conn, err := net.DialTimeout("tcp", host, 300*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", host, defaultUpstreamProbeTimeout)
 	if err != nil {
 		return false
 	}
 	_ = conn.Close()
 	return true
+}
+
+func writeJSONResponse(w http.ResponseWriter, statusCode int, payload any) {
+	b, err := json.Marshal(payload)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(statusCode)
+	_, _ = w.Write(b)
+}
+
+func marshalAPIError(code, message, codesStr string) []byte {
+	errObj := map[string]any{
+		"message": message,
+	}
+	if code != "" {
+		errObj["code"] = code
+	}
+	if codesStr != "" {
+		errObj["codes"] = codesStr
+	}
+	b, err := json.Marshal(map[string]any{"error": errObj})
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 func isAllowedHTTPMethod(method string) bool {
@@ -828,6 +882,13 @@ func (s *GatewayServer) buildRPCHandler(baseHandler http.Handler, grpcCfg config
 
 			expectedToken := strings.TrimSpace(grpcCfg.AuthToken)
 			if expectedToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(expectedToken)) != 1 {
+				lang := ""
+				if s.cfgMgr != nil {
+					if snap := s.cfgMgr.Get(); snap != nil {
+						lang = snap.Core.Language
+					}
+				}
+				unauthMsg := config.T(lang, config.MsgGRPCUnauthenticated)
 				if isGRPC {
 					// Comply with standard gRPC over HTTP/2 status framing
 					w.Header().Set("Content-Type", "application/grpc")
@@ -837,7 +898,7 @@ func (s *GatewayServer) buildRPCHandler(baseHandler http.Handler, grpcCfg config
 					w.Header().Set("X-JaguarGate-Codes", "JG-SEC-401")
 					w.WriteHeader(http.StatusOK)
 					w.Header().Set("Grpc-Status", "16") // 16 = UNAUTHENTICATED
-					w.Header().Set("Grpc-Message", "JaguarGate: RPC / gRPC caller is unauthenticated (JG-SEC-401)")
+					w.Header().Set("Grpc-Message", unauthMsg)
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -845,7 +906,7 @@ func (s *GatewayServer) buildRPCHandler(baseHandler http.Handler, grpcCfg config
 				w.Header().Set("X-JaguarGate-Severity", "INTRUSION_ALERT")
 				w.Header().Set("X-JaguarGate-Codes", "JG-SEC-401")
 				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(`{"error":{"code":"unauthenticated","message":"JaguarGate: RPC / gRPC caller is unauthenticated (JG-SEC-401)"}}`))
+				_, _ = w.Write(marshalAPIError("unauthenticated", unauthMsg, ""))
 				return
 			}
 		}

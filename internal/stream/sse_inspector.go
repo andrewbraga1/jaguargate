@@ -848,7 +848,7 @@ func (s *SSEInspector) haltOnCanaryLeak() {
 			"type": "error",
 			"error": map[string]any{
 				"type":    "invalid_request_error",
-				"message": "JaguarGate: System Prompt Leak Halted (JG-SEC-501)",
+				"message": config.T(lang, config.MsgCanaryStreamError),
 			},
 		}
 		if b, err := json.Marshal(errEvent); err == nil {

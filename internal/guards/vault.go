@@ -57,7 +57,10 @@ func sanitizeLabel(name string) string {
 	return b.String()
 }
 
-const maxVaultEntries = 16384
+const (
+	maxVaultEntries = 16384
+	defaultVaultTTL = 5 * time.Minute
+)
 
 // ExternalKV allows PIIVault to replicate masked tokens into the Stage 4 Hybrid L1/L2 State Store.
 type ExternalKV interface {
@@ -150,7 +153,7 @@ func (v *PIIVault) MaskTextWithSessionChecked(sessionID, input string, cfg confi
 
 	ttl := time.Duration(cfg.TTLSeconds) * time.Second
 	if ttl <= 0 {
-		ttl = 5 * time.Minute
+		ttl = defaultVaultTTL
 	}
 
 	out := input
@@ -185,7 +188,7 @@ func (v *PIIVault) MaskTextWithSessionChecked(sessionID, input string, cfg confi
 				if !slices.Contains(extraCodes, "JG-EXT-602") {
 					extraCodes = append(extraCodes, "JG-EXT-602")
 				}
-				return "[JG-VAULT-STORE-UNAVAILABLE]"
+				return config.PlaceholderVaultUnavailable
 			}
 			return token
 		})
