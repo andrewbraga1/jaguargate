@@ -790,7 +790,7 @@ func (s *SSEInspector) inspectStreamFragment(fragment string) (string, bool) {
 		maxWindowRunes = 64
 	}
 
-	safeEmit, hold := splitHoldbackSuffix(cleaned, s.canaryToken, maxWindowRunes)
+	safeEmit, hold := splitHoldbackSuffix(cleaned, s.canaryToken, hasDynamicSecretDetectors(s.cfg), maxWindowRunes)
 	s.holdback = hold + incompleteVaultHold
 
 	return safeEmit, true
@@ -828,7 +828,7 @@ func (s *SSEInspector) inspectToolArgStreamFragment(tracker *streamToolCallTrack
 		maxWindowRunes = 64
 	}
 
-	safeEmit, hold := splitHoldbackSuffix(cleaned, s.canaryToken, maxWindowRunes)
+	safeEmit, hold := splitHoldbackSuffix(cleaned, s.canaryToken, hasDynamicSecretDetectors(s.cfg), maxWindowRunes)
 	tracker.argHoldback = hold + incompleteVaultHold
 
 	return safeEmit, true
@@ -1203,7 +1203,24 @@ func splitIncompleteVaultTokenSuffix(s string) (string, string) {
 	return s[:idx], tail
 }
 
-func splitHoldbackSuffix(text, canary string, maxRunes int) (string, string) {
+func hasDynamicSecretDetectors(cfg *config.Config) bool {
+	if cfg == nil || !cfg.Guards.PIIVault.Enabled || cfg.Guards.PIIVault.RestoreSecrets {
+		return false
+	}
+	ov := cfg.Guards.PIIVault.PatternOverrides
+	if strings.TrimSpace(ov.APISecrets) != "" || strings.TrimSpace(ov.AWSKeys) != "" ||
+		strings.TrimSpace(ov.JWTTokens) != "" || strings.TrimSpace(ov.PrivateKeys) != "" {
+		return true
+	}
+	for _, cp := range cfg.Guards.PIIVault.CustomPatterns {
+		if cp.IsEnabled() && cp.IsSecret && strings.TrimSpace(cp.Regex) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func splitHoldbackSuffix(text, canary string, holdTrailingToken bool, maxRunes int) (string, string) {
 	if text == "" {
 		return "", ""
 	}
@@ -1287,6 +1304,18 @@ func splitHoldbackSuffix(text, canary string, maxRunes int) (string, string) {
 					earliestHoldIdx = idx
 				}
 				break
+			}
+		}
+	}
+
+	// When custom secret patterns or pattern_overrides are configured, hold back any trailing
+	// incomplete token fragment so split overridden/custom secrets reassemble across SSE chunks.
+	if holdTrailingToken && len(tail) > 0 {
+		lastDelim := strings.LastIndexAny(tail, " \t\r\n\"'(),;{}[]")
+		tokStart := lastDelim + 1
+		if tokStart < len(tail) {
+			if earliestHoldIdx == -1 || tokStart < earliestHoldIdx {
+				earliestHoldIdx = tokStart
 			}
 		}
 	}

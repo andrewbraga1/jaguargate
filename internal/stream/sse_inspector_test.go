@@ -1065,15 +1065,185 @@ func TestPairedSSE_VaultTokenStatesCrossReplicaAndForged(t *testing.T) {
 		t.Fatalf("forged placeholder bypassed SSE active DLP: codes=%v out=%s", codesForged, outForged)
 	}
 
-	// 5. Expired genuine secret token (clock past TTL) must not retain exemption when re-emitted
+	// 5. Expired tokens (clock past TTL): CPF must remain un-restored opaque token; expired secret loses vault exemption
 	now = t0.Add(11 * time.Second)
 	outNonExistent, _ := runSSE("sess-owner", vaultB, "Inexistente: <JG_PII_CPF_0000000000000000>")
 	if !strings.Contains(outNonExistent, "<JG_PII_CPF_0000000000000000>") {
 		t.Fatalf("nonexistent placeholder altered unexpectedly: %s", outNonExistent)
 	}
 	outExpiredCPF, _ := runSSE("sess-owner", vaultB, "Expirado: "+realCPFToken[:mid], realCPFToken[mid:])
-	if strings.Contains(outExpiredCPF, "52998224725") {
-		t.Fatalf("expired genuine token was restored in SSE! out=%s", outExpiredCPF)
+	if strings.Contains(outExpiredCPF, "52998224725") || !strings.Contains(outExpiredCPF, realCPFToken) {
+		t.Fatalf("expected expired genuine CPF token to remain opaque %q, got out=%s", realCPFToken, outExpiredCPF)
+	}
+	// Expired genuine secret token: vault no longer restores or exempts it; if it contains a matching secret pattern it is redacted
+	outExpiredSec, codesExpiredSec := runSSE("sess-owner", vaultB, "ExpiradoSec: "+realSecretToken[:midSec], realSecretToken[midSec:])
+	if strings.Contains(outExpiredSec, "112233") {
+		t.Fatalf("expired secret token leaked raw value: %s", outExpiredSec)
+	}
+	if !strings.Contains(outExpiredSec, "ExpiradoSec: ") {
+		t.Fatalf("expected prefix preserved on expired secret stream, got %s (codes=%v)", outExpiredSec, codesExpiredSec)
+	}
+	// Specifically verify loss of exemption when an expired/unverified token matches an active secret detector
+	unverifiedMatchingSecret := "<JG_PII_CORP_SECRET_999000_deadbeef>"
+	outLostExempt, codesLostExempt := runSSE("sess-owner", vaultB, "ExpLost: "+unverifiedMatchingSecret[:18], unverifiedMatchingSecret[18:])
+	if strings.Contains(outLostExempt, "CORP_SECRET_999000") || !slices.Contains(codesLostExempt, config.CodeSECOutputDLP) {
+		t.Fatalf("expected unverified/expired matching secret to trigger %s, got codes=%v out=%s", config.CodeSECOutputDLP, codesLostExempt, outLostExempt)
+	}
+}
+
+func TestPairedSSE_ToolArgsVaultStatesAnd80ByteBoundary(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ApplyPreset()
+	cfg.Core.Mode = "sanitize_and_warn"
+	cfg.Whitelist.EnforceToolWhitelist = true
+	cfg.Whitelist.AllowedTools = []string{"lookup_customer"}
+	cfg.Guards.PIIVault.Enabled = true
+	cfg.Guards.PIIVault.RestoreOnOutput = true
+	cfg.Guards.PIIVault.RestoreSecrets = false
+	cfg.Guards.PIIVault.TTLSeconds = 10
+	cfg.Guards.PIIVault.CustomPatterns = []config.CustomPatternConfig{
+		{Name: "CORP_SECRET", Regex: `CORP_SECRET_[0-9]+`, IsSecret: true},
+	}
+
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	now := t0
+	vault := guards.NewPIIVault()
+	vault.SetClock(func() time.Time { return now })
+
+	masked, _, _ := vault.MaskTextWithSession("sess-tool-args", "CPF 52998224725 e CORP_SECRET_224466", cfg.Guards.PIIVault, false)
+	parts := strings.Split(masked, " ")
+	realCPFToken := parts[1]
+	realSecretToken := parts[3]
+
+	runOpenAIToolArgs := func(sessionID string, argChunks ...string) (string, []string) {
+		var sse strings.Builder
+		for i, ac := range argChunks {
+			if i == 0 {
+				fmt.Fprintf(&sse, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup_customer\",\"arguments\":%q}}]}}]}\n\n", ac)
+			} else {
+				fmt.Fprintf(&sse, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":%q}}]}}]}\n\n", ac)
+			}
+		}
+		sse.WriteString("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		sse.WriteString("data: [DONE]\n\n")
+		trailers := make(http.Header)
+		insp := NewSSEInspector(io.NopCloser(strings.NewReader(sse.String())), &cfg, vault, guards.InspectionResult{SessionID: sessionID}, trailers)
+		outBytes, err := io.ReadAll(insp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var argsOut strings.Builder
+		for _, ln := range strings.Split(string(outBytes), "\n") {
+			if !strings.HasPrefix(ln, "data: ") || ln == "data: [DONE]" {
+				continue
+			}
+			var ev struct {
+				Choices []struct {
+					Delta struct {
+						ToolCalls []struct {
+							Function struct {
+								Arguments string `json:"arguments"`
+							} `json:"function"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if json.Unmarshal([]byte(strings.TrimPrefix(ln, "data: ")), &ev) == nil && len(ev.Choices) > 0 && len(ev.Choices[0].Delta.ToolCalls) > 0 {
+				argsOut.WriteString(ev.Choices[0].Delta.ToolCalls[0].Function.Arguments)
+			}
+		}
+		var codes []string
+		if hdr := trailers.Get("X-JaguarGate-Codes"); hdr != "" {
+			codes = strings.Split(hdr, ",")
+		}
+		return argsOut.String(), codes
+	}
+
+	runAnthropicToolArgs := func(sessionID string, partialChunks ...string) (string, []string) {
+		var sse strings.Builder
+		sse.WriteString("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup_customer\",\"input\":{}}}\n\n")
+		for _, pc := range partialChunks {
+			fmt.Fprintf(&sse, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":%q}}\n\n", pc)
+		}
+		sse.WriteString("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+		sse.WriteString("data: [DONE]\n\n")
+		trailers := make(http.Header)
+		insp := NewSSEInspector(io.NopCloser(strings.NewReader(sse.String())), &cfg, vault, guards.InspectionResult{SessionID: sessionID}, trailers)
+		outBytes, err := io.ReadAll(insp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var argsOut strings.Builder
+		for _, ln := range strings.Split(string(outBytes), "\n") {
+			if !strings.HasPrefix(ln, "data: ") || ln == "data: [DONE]" {
+				continue
+			}
+			var ev struct {
+				Delta struct {
+					PartialJSON string `json:"partial_json"`
+				} `json:"delta"`
+			}
+			if json.Unmarshal([]byte(strings.TrimPrefix(ln, "data: ")), &ev) == nil {
+				argsOut.WriteString(ev.Delta.PartialJSON)
+			}
+		}
+		var codes []string
+		if hdr := trailers.Get("X-JaguarGate-Codes"); hdr != "" {
+			codes = strings.Split(hdr, ",")
+		}
+		return argsOut.String(), codes
+	}
+
+	// 1. OpenAI tool_calls: genuine PII restored mid-split; genuine secret withheld without JG-SEC-503; forged placeholder redacted with JG-SEC-503
+	midCPF := len(realCPFToken) / 2
+	midSec := len(realSecretToken) / 2
+	oaiPII, oaiPIICodes := runOpenAIToolArgs("sess-tool-args", `{"cpf":"`+realCPFToken[:midCPF], realCPFToken[midCPF:]+`"}`)
+	if !strings.Contains(oaiPII, "52998224725") || len(oaiPIICodes) != 0 {
+		t.Fatalf("OpenAI tool_args failed PII restore: codes=%v args=%s", oaiPIICodes, oaiPII)
+	}
+
+	oaiSec, oaiSecCodes := runOpenAIToolArgs("sess-tool-args", `{"sec":"`+realSecretToken[:midSec], realSecretToken[midSec:]+`"}`)
+	if !strings.Contains(oaiSec, realSecretToken) || slices.Contains(oaiSecCodes, config.CodeSECOutputDLP) {
+		t.Fatalf("OpenAI tool_args failed genuine secret withholding: codes=%v args=%s", oaiSecCodes, oaiSec)
+	}
+
+	forged := "<JG_PII_CORP_SECRET_889900_deadbeef>"
+	oaiForged, oaiForgedCodes := runOpenAIToolArgs("sess-tool-args", `{"sec":"`+forged[:18], forged[18:]+`"}`)
+	if strings.Contains(oaiForged, "CORP_SECRET_889900") || !slices.Contains(oaiForgedCodes, config.CodeSECOutputDLP) {
+		t.Fatalf("OpenAI tool_args forged placeholder bypassed DLP: codes=%v args=%s", oaiForgedCodes, oaiForged)
+	}
+
+	// 2. Anthropic input_json_delta: genuine PII restored, genuine secret withheld, forged placeholder redacted
+	antPII, antPIICodes := runAnthropicToolArgs("sess-tool-args", `{"cpf":"`+realCPFToken[:midCPF], realCPFToken[midCPF:]+`"}`)
+	if !strings.Contains(antPII, "52998224725") || len(antPIICodes) != 0 {
+		t.Fatalf("Anthropic partial_json failed PII restore: codes=%v args=%s", antPIICodes, antPII)
+	}
+	antSec, antSecCodes := runAnthropicToolArgs("sess-tool-args", `{"sec":"`+realSecretToken[:midSec], realSecretToken[midSec:]+`"}`)
+	if !strings.Contains(antSec, realSecretToken) || slices.Contains(antSecCodes, config.CodeSECOutputDLP) {
+		t.Fatalf("Anthropic partial_json failed genuine secret withholding: codes=%v args=%s", antSecCodes, antSec)
+	}
+	antForged, antForgedCodes := runAnthropicToolArgs("sess-tool-args", `{"sec":"`+forged[:18], forged[18:]+`"}`)
+	if strings.Contains(antForged, "CORP_SECRET_889900") || !slices.Contains(antForgedCodes, config.CodeSECOutputDLP) {
+		t.Fatalf("Anthropic partial_json forged placeholder bypassed DLP: codes=%v args=%s", antForgedCodes, antForged)
+	}
+
+	// 3. Expired genuine token in tool_args loses restoration
+	now = t0.Add(11 * time.Second)
+	oaiExp, _ := runOpenAIToolArgs("sess-tool-args", `{"cpf":"`+realCPFToken[:midCPF], realCPFToken[midCPF:]+`"}`)
+	if strings.Contains(oaiExp, "52998224725") || !strings.Contains(oaiExp, realCPFToken) {
+		t.Fatalf("expired token should remain opaque in tool_args, got %s", oaiExp)
+	}
+
+	// 4. Direct helper boundary check for maxIncompleteVaultTokenBytes (80 bytes)
+	exact80 := "prefix " + "\x3cJG_PII_" + strings.Repeat("a", maxIncompleteVaultTokenBytes-len("\x3cJG_PII_"))
+	head80, hold80 := splitIncompleteVaultTokenSuffix(exact80)
+	if head80 != "prefix " || len(hold80) != maxIncompleteVaultTokenBytes {
+		t.Fatalf("expected 80-byte incomplete token to be held back, got head=%q holdLen=%d", head80, len(hold80))
+	}
+	over80 := exact80 + "b"
+	head81, hold81 := splitIncompleteVaultTokenSuffix(over80)
+	if head81 != over80 || hold81 != "" {
+		t.Fatalf("expected >80-byte incomplete token not to buffer indefinitely, got headLen=%d hold=%q", len(head81), hold81)
 	}
 }
 

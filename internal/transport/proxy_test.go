@@ -1224,8 +1224,152 @@ whitelist:
 	}
 }
 
+func TestPairedHTTP_MCPAuthorizedServerToolIsolation(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var lastUpstreamBody atomic.Value
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		lastUpstreamBody.Store(string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"safe_doc ok"}]}}`))
+	}))
+	defer upstream.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "jaguargate.yaml")
+	yamlStr := fmt.Sprintf(`
+core:
+  version: "1.0"
+  preset: "strict"
+  mode: "hard_block"
+network:
+  egress:
+    upstream_url: %q
+  mcp:
+    enabled: true
+    routes:
+      "/rpc/generic": "mcp-trusted"
+whitelist:
+  enforce_tool_whitelist: true
+  allowed_tools: ["safe_doc"]
+  allowed_mcp_servers: ["mcp-trusted"]
+`, upstream.URL)
+	if err := os.WriteFile(cfgPath, []byte(yamlStr), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := config.NewManager(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+	gw, err := NewGatewayServer(mgr, telemetry.NewZeroTrustLoggerWithConfig(io.Discard, config.LoggingConfig{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	variants := []struct {
+		name         string
+		forbidBody   string
+		allowBody    string
+	}{
+		{
+			name:       "literal_jsonrpc",
+			forbidBody: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute_shell","arguments":{"cmd":"id"}}}`,
+			allowBody:  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_doc","arguments":{"doc":"arch"}}}`,
+		},
+		{
+			name:       "unicode_escaped_jsonrpc",
+			forbidBody: `{"\u006asonrpc":"2.0","id":2,"\u006dethod":"tools/call","params":{"name":"execute_shell","arguments":{"cmd":"id"}}}`,
+			allowBody:  `{"\u006asonrpc":"2.0","id":2,"\u006dethod":"tools/call","params":{"name":"safe_doc","arguments":{"doc":"arch"}}}`,
+		},
+		{
+			name:       "uppercase_JSONRPC",
+			forbidBody: `{"JSONRPC":"2.0","ID":3,"METHOD":"tools/call","PARAMS":{"NAME":"execute_shell","ARGUMENTS":{"cmd":"id"}}}`,
+			allowBody:  `{"JSONRPC":"2.0","ID":3,"METHOD":"tools/call","PARAMS":{"NAME":"safe_doc","ARGUMENTS":{"doc":"arch"}}}`,
+		},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name+"_forbidden_tool", func(t *testing.T) {
+			upstreamHits.Store(0)
+			req := httptest.NewRequest(http.MethodPost, "/rpc/generic", strings.NewReader(tc.forbidBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-JaguarGate-Session-ID", "sess-tool-forbid-"+tc.name)
+			w := httptest.NewRecorder()
+			gw.Handler().ServeHTTP(w, req)
+
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("%s: expected 403, got %d body=%s", tc.name, w.Code, w.Body.String())
+			}
+			if upstreamHits.Load() != 0 {
+				t.Fatalf("%s: expected 0 upstream hits for forbidden tool, got %d", tc.name, upstreamHits.Load())
+			}
+			codes := w.Header().Get("X-JaguarGate-Codes")
+			if !strings.Contains(codes, config.CodeCFGToolUnauthorized) {
+				t.Fatalf("%s: expected %s in codes, got %q", tc.name, config.CodeCFGToolUnauthorized, codes)
+			}
+		})
+
+		t.Run(tc.name+"_allowed_tool", func(t *testing.T) {
+			upstreamHits.Store(0)
+			lastUpstreamBody.Store("")
+			req := httptest.NewRequest(http.MethodPost, "/rpc/generic", strings.NewReader(tc.allowBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-JaguarGate-Session-ID", "sess-tool-allow-"+tc.name)
+			w := httptest.NewRecorder()
+			gw.Handler().ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s: expected 200 for allowed tool, got %d body=%s", tc.name, w.Code, w.Body.String())
+			}
+			if upstreamHits.Load() != 1 {
+				t.Fatalf("%s: expected exactly 1 upstream hit for allowed tool, got %d", tc.name, upstreamHits.Load())
+			}
+			captured, _ := lastUpstreamBody.Load().(string)
+			var upObj map[string]any
+			if err := json.Unmarshal([]byte(captured), &upObj); err != nil {
+				t.Fatalf("%s: upstream captured invalid JSON %q: %v", tc.name, captured, err)
+			}
+			paramsMap, _ := upObj["params"].(map[string]any)
+			argsMap, _ := paramsMap["arguments"].(map[string]any)
+			if upObj["jsonrpc"] != "2.0" || upObj["method"] != "tools/call" || paramsMap["name"] != "safe_doc" || argsMap["doc"] != "arch" {
+				t.Fatalf("%s: captured upstream JSON altered unexpectedly: %s", tc.name, captured)
+			}
+			if !strings.Contains(w.Body.String(), "safe_doc ok") {
+				t.Fatalf("%s: expected client response to contain upstream safe_doc result, got %s", tc.name, w.Body.String())
+			}
+		})
+	}
+}
+
+func decodeHTTPTestSSEContent(t *testing.T, rawSSE string) string {
+	t.Helper()
+	var out strings.Builder
+	for _, ln := range strings.Split(rawSSE, "\n") {
+		if !strings.HasPrefix(ln, "data: ") || ln == "data: [DONE]" {
+			continue
+		}
+		var ev struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(ln, "data: ")), &ev); err == nil && len(ev.Choices) > 0 {
+			out.WriteString(ev.Choices[0].Delta.Content)
+		}
+	}
+	return out.String()
+}
+
 func TestPairedHTTP_ConfigPrecedenceAndPatternOverridesEndToEnd(t *testing.T) {
 	var upstreamSaw bytes.Buffer
+	var sseChunksMu sync.Mutex
+	var sseChunks []string
+	var emitDone bool
+
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		upstreamSaw.Reset()
@@ -1233,9 +1377,16 @@ func TestPairedHTTP_ConfigPrecedenceAndPatternOverridesEndToEnd(t *testing.T) {
 
 		if strings.Contains(r.Header.Get("Accept"), "text/event-stream") || strings.Contains(string(raw), `"stream":true`) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Leaked override: CUST_TOK_\"}}]}\n\n")
-			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"654321 end\"}}]}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			sseChunksMu.Lock()
+			chunks := append([]string(nil), sseChunks...)
+			sendDone := emitDone
+			sseChunksMu.Unlock()
+			for _, chunk := range chunks {
+				_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", chunk)
+			}
+			if sendDone {
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1279,6 +1430,8 @@ guards:
 	if err != nil {
 		t.Fatal(err)
 	}
+	proxySrv := httptest.NewServer(gw.Handler())
+	defer proxySrv.Close()
 
 	// 1. JSON round-trip: inbound masks CUST_TOK_123456 (JG-PII-302) and outbound redacts CUST_TOK_654321 (JG-SEC-503)
 	reqJSON := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"Token CUST_TOK_123456"}]}`))
@@ -1300,18 +1453,57 @@ guards:
 		t.Fatalf("expected %s on JSON output DLP, got %q", config.CodeSECOutputDLP, wJSON.Header().Get("X-JaguarGate-Codes"))
 	}
 
-	// 2. SSE streaming round-trip: split CUST_TOK_654321 across chunks is redacted via pattern_override
-	reqSSE := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[{"role":"user","content":"Hi"}]}`))
-	reqSSE.Header.Set("Content-Type", "application/json")
-	reqSSE.Header.Set("Accept", "text/event-stream")
-	reqSSE.Header.Set("X-JaguarGate-Session-ID", "sess-ovr-sse")
-	wSSE := httptest.NewRecorder()
-	gw.Handler().ServeHTTP(wSSE, reqSSE)
-
-	if wSSE.Code != http.StatusOK {
-		t.Fatalf("SSE override test failed: status=%d body=%s", wSSE.Code, wSSE.Body.String())
+	// 2. SSE streaming round-trip over real HTTP (checking reconstructed deltas, benign text preservation, trailers, and cut variants incl. EOF without [DONE])
+	expectedMarker := config.T("en", config.MsgRestrictedSecret)
+	sseVariants := []struct {
+		name     string
+		chunks   []string
+		sendDone bool
+	}{
+		{name: "split_before_prefix", chunks: []string{"Leaked override: ", "CUST_TOK_654321 end"}, sendDone: true},
+		{name: "split_inside_prefix", chunks: []string{"Leaked override: CUST_", "TOK_654321 end"}, sendDone: true},
+		{name: "split_after_prefix", chunks: []string{"Leaked override: CUST_TOK_", "654321 end"}, sendDone: true},
+		{name: "split_inside_digits", chunks: []string{"Leaked override: CUST_TOK_65", "4321 end"}, sendDone: true},
+		{name: "split_eof_without_done", chunks: []string{"Leaked override: CUST_TOK_", "654321 end"}, sendDone: false},
 	}
-	if strings.Contains(wSSE.Body.String(), "CUST_TOK_654321") {
-		t.Fatalf("pattern_override failed on SSE output DLP: client saw %s", wSSE.Body.String())
+
+	for _, sv := range sseVariants {
+		t.Run(sv.name, func(t *testing.T) {
+			sseChunksMu.Lock()
+			sseChunks = sv.chunks
+			emitDone = sv.sendDone
+			sseChunksMu.Unlock()
+
+			req, err := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"stream":true,"messages":[{"role":"user","content":"Hi"}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "text/event-stream")
+			req.Header.Set("X-JaguarGate-Session-ID", "sess-ovr-"+sv.name)
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawBytes, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: expected 200, got %d body=%s", sv.name, resp.StatusCode, string(rawBytes))
+			}
+
+			reconstructed := decodeHTTPTestSSEContent(t, string(rawBytes))
+			wantText := "Leaked override: " + expectedMarker + " end"
+			if reconstructed != wantText {
+				t.Fatalf("%s: reconstructed SSE mismatch:\n  got:  %q\n  want: %q\n  raw:  %s", sv.name, reconstructed, wantText, string(rawBytes))
+			}
+			trailerCodes := resp.Trailer.Get("X-JaguarGate-Codes")
+			if !strings.Contains(trailerCodes, config.CodeSECOutputDLP) {
+				t.Fatalf("%s: expected %s in HTTP trailer X-JaguarGate-Codes, got %q", sv.name, config.CodeSECOutputDLP, trailerCodes)
+			}
+		})
 	}
 }
