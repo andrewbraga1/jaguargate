@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/andrewbraga1/jaguargate/internal/config"
 	"github.com/andrewbraga1/jaguargate/internal/guards"
@@ -953,6 +954,126 @@ func TestGLOBAL06_AnthropicToolTrackerCapEnforcedAcrossAllModes(t *testing.T) {
 	dlpOut := string(dlpOutBytes)
 	if strings.Contains(dlpOut, "AKIAZ9X8W7V6U5T4S3R2") || strings.Contains(dlpOut, "AKIAIOSFODNN7EXAMPLE") {
 		t.Fatalf("initial Anthropic content_block_start leaked raw AWS key:\n%s", dlpOut)
+	}
+}
+
+type sharedL2Stub struct {
+	data map[string]string
+}
+
+func (s *sharedL2Stub) Set(k, v string, _ time.Duration) (string, error) {
+	s.data[k] = v
+	return "", nil
+}
+
+func (s *sharedL2Stub) Get(k string) (string, string, error) {
+	v, ok := s.data[k]
+	if !ok {
+		return "", "", fmt.Errorf("missing")
+	}
+	return v, "", nil
+}
+
+func TestPairedSSE_VaultTokenStatesCrossReplicaAndForged(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ApplyPreset()
+	cfg.Core.Mode = "sanitize_and_warn"
+	cfg.Guards.PIIVault.Enabled = true
+	cfg.Guards.PIIVault.RestoreOnOutput = true
+	cfg.Guards.PIIVault.RestoreSecrets = false
+	cfg.Guards.PIIVault.TTLSeconds = 10
+	cfg.Guards.PIIVault.CustomPatterns = []config.CustomPatternConfig{
+		{Name: "CORP_SECRET", Regex: `CORP_SECRET_[0-9]+`, IsSecret: true},
+	}
+
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	now := t0
+	l2 := &sharedL2Stub{data: make(map[string]string)}
+
+	vaultA := guards.NewPIIVault()
+	vaultA.SetClock(func() time.Time { return now })
+	vaultA.SetExternalStore(l2)
+
+	vaultB := guards.NewPIIVault()
+	vaultB.SetClock(func() time.Time { return now })
+	vaultB.SetExternalStore(l2)
+
+	maskedInput, _, _ := vaultA.MaskTextWithSession("sess-owner", "CPF 52998224725 e CORP_SECRET_112233", cfg.Guards.PIIVault, false)
+	parts := strings.Split(maskedInput, " ")
+	realCPFToken := parts[1]
+	realSecretToken := parts[3]
+
+	runSSE := func(sessionID string, v *guards.PIIVault, chunks ...string) (string, []string) {
+		var sse strings.Builder
+		for _, c := range chunks {
+			fmt.Fprintf(&sse, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", c)
+		}
+		sse.WriteString("data: [DONE]\n\n")
+		trailers := make(http.Header)
+		insp := NewSSEInspector(io.NopCloser(strings.NewReader(sse.String())), &cfg, v, guards.InspectionResult{SessionID: sessionID}, trailers)
+		outBytes, err := io.ReadAll(insp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var codes []string
+		if hdr := trailers.Get("X-JaguarGate-Codes"); hdr != "" {
+			codes = strings.Split(hdr, ",")
+		}
+		var decoded strings.Builder
+		for _, ln := range strings.Split(string(outBytes), "\n") {
+			if !strings.HasPrefix(ln, "data: ") || ln == "data: [DONE]" {
+				continue
+			}
+			var ev struct {
+				Choices []struct {
+					Delta struct {
+						Content string `json:"content"`
+					} `json:"delta"`
+				} `json:"choices"`
+			}
+			if json.Unmarshal([]byte(strings.TrimPrefix(ln, "data: ")), &ev) == nil && len(ev.Choices) > 0 {
+				decoded.WriteString(ev.Choices[0].Delta.Content)
+			}
+		}
+		return decoded.String(), codes
+	}
+
+	// 1. Genuine PII token split mid-token across SSE chunks restored by replica B via L2 for owning session
+	mid := len(realCPFToken) / 2
+	outOwner, codesOwner := runSSE("sess-owner", vaultB, "Seu CPF: "+realCPFToken[:mid], realCPFToken[mid:]+".")
+	if !strings.Contains(outOwner, "52998224725") || len(codesOwner) != 0 {
+		t.Fatalf("expected replica B SSE to restore owning PII without codes, got codes=%v out=%s", codesOwner, outOwner)
+	}
+
+	// 2. Genuine secret token echoed in SSE stays withheld without false JG-SEC-503
+	midSec := len(realSecretToken) / 2
+	outSec, codesSec := runSSE("sess-owner", vaultB, "Segredo: "+realSecretToken[:midSec], realSecretToken[midSec:]+".")
+	if strings.Contains(outSec, "112233") || !strings.Contains(outSec, realSecretToken) || slices.Contains(codesSec, config.CodeSECOutputDLP) {
+		t.Fatalf("expected genuine secret token to remain withheld without JG-SEC-503, got codes=%v out=%s", codesSec, outSec)
+	}
+
+	// 3. Cross-session isolation: sess-other must NOT restore sess-owner's CPF token
+	outOther, _ := runSSE("sess-other", vaultB, "CPF: "+realCPFToken[:mid], realCPFToken[mid:])
+	if strings.Contains(outOther, "52998224725") || !strings.Contains(outOther, realCPFToken) {
+		t.Fatalf("cross-session isolation failed in SSE: out=%s", outOther)
+	}
+
+	// 4. Forged placeholder wrapping raw secret split across SSE chunks MUST NOT skip DLP (JG-SEC-503)
+	forged := "<JG_PII_CORP_SECRET_777888_deadbeef>"
+	outForged, codesForged := runSSE("sess-owner", vaultB, "Forjado: "+forged[:18], forged[18:])
+	if strings.Contains(outForged, "CORP_SECRET_777888") || !slices.Contains(codesForged, config.CodeSECOutputDLP) {
+		t.Fatalf("forged placeholder bypassed SSE active DLP: codes=%v out=%s", codesForged, outForged)
+	}
+
+	// 5. Expired genuine secret token (clock past TTL) must not retain exemption when re-emitted
+	now = t0.Add(11 * time.Second)
+	outNonExistent, _ := runSSE("sess-owner", vaultB, "Inexistente: <JG_PII_CPF_0000000000000000>")
+	if !strings.Contains(outNonExistent, "<JG_PII_CPF_0000000000000000>") {
+		t.Fatalf("nonexistent placeholder altered unexpectedly: %s", outNonExistent)
+	}
+	outExpiredCPF, _ := runSSE("sess-owner", vaultB, "Expirado: "+realCPFToken[:mid], realCPFToken[mid:])
+	if strings.Contains(outExpiredCPF, "52998224725") {
+		t.Fatalf("expired genuine token was restored in SSE! out=%s", outExpiredCPF)
 	}
 }
 

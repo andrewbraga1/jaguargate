@@ -775,7 +775,8 @@ func (s *SSEInspector) inspectStreamFragment(fragment string) (string, bool) {
 		}
 	}
 
-	cleaned, codes, leaked := guards.SanitizeOutputTextWithSession(s.sessionID, combined, s.canaryToken, s.cfg, s.vault)
+	inspectPart, incompleteVaultHold := splitIncompleteVaultTokenSuffix(combined)
+	cleaned, codes, leaked := guards.SanitizeOutputTextWithSession(s.sessionID, inspectPart, s.canaryToken, s.cfg, s.vault)
 	for _, c := range codes {
 		s.recordCode(c)
 	}
@@ -790,7 +791,7 @@ func (s *SSEInspector) inspectStreamFragment(fragment string) (string, bool) {
 	}
 
 	safeEmit, hold := splitHoldbackSuffix(cleaned, s.canaryToken, maxWindowRunes)
-	s.holdback = hold
+	s.holdback = hold + incompleteVaultHold
 
 	return safeEmit, true
 }
@@ -806,7 +807,8 @@ func (s *SSEInspector) inspectToolArgStreamFragment(tracker *streamToolCallTrack
 	combined := tracker.argHoldback + string(validBytes)
 	tracker.argHoldback = ""
 
-	cleaned, codes, leaked := guards.SanitizeOutputToolArgChunk(s.sessionID, combined, s.canaryToken, s.cfg, s.vault, &tracker.pemState)
+	inspectPart, incompleteVaultHold := splitIncompleteVaultTokenSuffix(combined)
+	cleaned, codes, leaked := guards.SanitizeOutputToolArgChunk(s.sessionID, inspectPart, s.canaryToken, s.cfg, s.vault, &tracker.pemState)
 	for _, c := range codes {
 		s.recordCode(c)
 	}
@@ -817,6 +819,7 @@ func (s *SSEInspector) inspectToolArgStreamFragment(tracker *streamToolCallTrack
 
 	isShadow := s.cfg != nil && s.cfg.Core.Mode == "shadow"
 	if tracker.pemState.Active && !isShadow {
+		tracker.argHoldback = incompleteVaultHold
 		return cleaned, true
 	}
 
@@ -826,7 +829,7 @@ func (s *SSEInspector) inspectToolArgStreamFragment(tracker *streamToolCallTrack
 	}
 
 	safeEmit, hold := splitHoldbackSuffix(cleaned, s.canaryToken, maxWindowRunes)
-	tracker.argHoldback = hold
+	tracker.argHoldback = hold + incompleteVaultHold
 
 	return safeEmit, true
 }
@@ -1178,6 +1181,28 @@ func splitCompleteUTF8(b []byte) ([]byte, []byte) {
 
 // splitHoldbackSuffix checks if the tail of a rune slice contains a partially opened pattern
 // that hasn't closed yet, holding it back for the next SSE chunk.
+const maxIncompleteVaultTokenBytes = 80
+
+func splitIncompleteVaultTokenSuffix(s string) (string, string) {
+	idx := strings.LastIndex(s, piiOpenPrefix)
+	if idx == -1 {
+		return s, ""
+	}
+	tail := s[idx:]
+	if len(tail) > maxIncompleteVaultTokenBytes || strings.Contains(tail, "\x3e") {
+		return s, ""
+	}
+	// Only hold back characters plausible for a <JG_PII_LABEL_hex> token so normal prose after "<JG_PII_" isn't delayed.
+	for i := len(piiOpenPrefix); i < len(tail); i++ {
+		c := tail[i]
+		isValid := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'f') || (c >= '0' && c <= '9') || c == '_'
+		if !isValid {
+			return s, ""
+		}
+	}
+	return s[:idx], tail
+}
+
 func splitHoldbackSuffix(text, canary string, maxRunes int) (string, string) {
 	if text == "" {
 		return "", ""

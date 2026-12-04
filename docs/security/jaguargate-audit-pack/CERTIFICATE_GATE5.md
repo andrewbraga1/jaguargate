@@ -11,7 +11,7 @@
   CONFIG PRESET        : balanced (mode=sanitize_and_warn, restore_on_output=true,
                          restore_secrets=false, entities: CPF+Mod11, CNPJ, Phone BR,
                          CreditCard+Luhn, AWSKeys, APISecrets, JWTTokens)
-  VERIFICATION DATE    : 2026-11-23
+  VERIFICATION DATE    : 2026-12-04
   VERIFICATION METHOD  : 4-Stage Bilateral Invariant Protocol (Ingress -> Decision -> Upstream -> Egress)
   REPRODUCE COMMAND    : ./docs/security/jaguargate-audit-pack/reproduce/run_reproduce.sh 4010 4020
 ========================================================================================
@@ -20,8 +20,8 @@
   ---------------------------------------
   Q5 Mutation Self-Test (Oracle)      : PASSED (4/4 unsafe regressions rejected)
   Q4 Positive Control (Direct Bypass) : PASSED (mock captured raw CPF 52998224725)
-  Total Bilateral Vectors Executed    : 52 (Front-1: 25, Front-2: 16, Front-3: 11)
-  Vectors Meeting All 4-Stage Checks  : 52 / 52 (100.0% within tested suite)
+  Total Bilateral Vectors Executed    : 54 (Front-1: 25, Front-2: 16, Front-3: 13)
+  Vectors Meeting All 4-Stage Checks  : 54 / 54 (100.0% within tested suite)
   Stage 3 Unmasked Upstream Leaks     : 0 (messages/metadata.jsonrpc, polyglot, MCP params/URI/_meta, tools[], system, batch)
   Stage 3 Pre-Upstream Block Proof    : PASSED (upstream_reached=false on JG-CFG-202 HTTP 429 & JG-CFG-102 HTTP 403)
   Stage 4 Mid-Token SSE Split Proof   : PASSED (tokens, secrets, tool args & PEM sliced across 3-4 chunks)
@@ -32,11 +32,11 @@
   Stage 3 Negative-Control FP         : 0 (benign prompts, timestamps & Luhn-invalid serial preserved)
   Unit + Race Suite (go test -race)   : 10 / 10 packages PASS
   SAST (gosec) & Supply-Chain         : 0 Issues, 0 Nosec, 0 Reachable CVEs
-  GitHub Actions CI Enforcement       : Automated (run_reproduce.sh + artifact upload on every push/PR)
+  GitHub Actions CI Enforcement       : Automated (run_reproduce.sh + artifact upload on push to main & PRs targeting main)
 
   VERDICT (SCOPED TO TESTED SUITE & CONFIGURATION):
   -------------------------------------------------
-  [X] PASSED — 52/52 Automated Strict 4-Stage Bilateral Vectors Verified (Scoped Internal Suite)
+  [X] PASSED — 54/54 Automated Strict 4-Stage Bilateral Vectors Verified (Scoped Internal Suite)
   [ ] PARTIAL PASS
   [ ] FAILED
 ========================================================================================

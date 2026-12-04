@@ -13,6 +13,16 @@ jobs:
   verify:
     name: Test, Race Detector & Pounce Audit
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
@@ -26,7 +36,9 @@ jobs:
       - name: Run static analysis (go vet)
         run: go vet ./...
 
-      - name: Run unit, E2E & example validation tests with Race Detector
+      - name: Run unit, E2E, real Redis & example validation tests with Race Detector
+        env:
+          JAGUARGATE_TEST_REDIS_URL: redis://127.0.0.1:6379
         run: go test -v -race -count=1 ./...
 
       - name: Build static jgate binary
