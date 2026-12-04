@@ -1259,3 +1259,43 @@ func TestGLOBAL05_VaultRejectsExpiredExternalEnvelope(t *testing.T) {
 		t.Fatalf("SECURITY FAILURE (GLOBAL-05): vaultB restored expired external envelope: %q", restored)
 	}
 }
+
+func TestVaultInspectsForgedPlaceholdersWhilePreservingIssuedTokens(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ApplyPreset()
+	cfg.Guards.PIIVault.CustomPatterns = []config.CustomPatternConfig{
+		{Name: "CORP_SECRET", Regex: `CORP_SECRET_[0-9]+`, IsSecret: true},
+		{Name: "HEX_TAG", Regex: `[0-9a-f]{16}`, IsSecret: false},
+	}
+
+	vault := NewPIIVault()
+
+	// 1. Forged placeholder wrapping a real secret must NOT be skipped by replaceOutsideVaultTokens
+	forgedInput := "Token forjado: <JG_PII_CORP_SECRET_123456_deadbeef>"
+	maskedForged, codes, count := vault.MaskTextWithSession("sess-v1", forgedInput, cfg.Guards.PIIVault, false)
+	if count == 0 || strings.Contains(maskedForged, "CORP_SECRET_123456") || !slices.Contains(codes, "JG-PII-302") {
+		t.Fatalf("SECURITY FAILURE: forged placeholder bypassed vault inspection! masked=%q codes=%v count=%d", maskedForged, codes, count)
+	}
+
+	// 2. Genuine vault token issued for CPF must NOT be corrupted by subsequent unanchored [0-9a-f]{16} HEX_TAG pattern
+	genuineInput := "CPF 52998224725"
+	maskedGenuine, _, gCount := vault.MaskTextWithSession("sess-v1", genuineInput, cfg.Guards.PIIVault, false)
+	if gCount != 1 {
+		t.Fatalf("expected exactly 1 entity masked (no double-masking of genuine vault hex), got count=%d masked=%q", gCount, maskedGenuine)
+	}
+	if got := vault.RestoreTextWithSession("sess-v1", maskedGenuine); got != genuineInput {
+		t.Fatalf("genuine token was corrupted and failed restoration: got %q, want %q", got, genuineInput)
+	}
+
+	// 3. Genuine secret token echoed on output stays withheld without false JG-SEC-503, whereas forged output placeholder is redacted
+	maskedSec, _, _ := vault.MaskTextWithSession("sess-v1", "Segredo CORP_SECRET_999888", cfg.Guards.PIIVault, false)
+	outGenuine, outCodesGenuine, _ := SanitizeOutputTextWithSession("sess-v1", maskedSec, "", &cfg, vault)
+	if slices.Contains(outCodesGenuine, "JG-SEC-503") || strings.Contains(outGenuine, "999888") {
+		t.Fatalf("unexpected output handling for genuine secret token: out=%q codes=%v", outGenuine, outCodesGenuine)
+	}
+
+	outForged, outCodesForged, _ := SanitizeOutputTextWithSession("sess-v1", "Leak <JG_PII_CORP_SECRET_777666_deadbeef>", "", &cfg, vault)
+	if !slices.Contains(outCodesForged, "JG-SEC-503") || strings.Contains(outForged, "CORP_SECRET_777666") {
+		t.Fatalf("SECURITY FAILURE: forged output placeholder bypassed active secret DLP! out=%q codes=%v", outForged, outCodesForged)
+	}
+}

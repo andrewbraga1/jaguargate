@@ -58,9 +58,7 @@ func SanitizeToolCallsSliceDetailed(rawTools []any, cfg config.WhitelistConfig, 
 		toolName := extractToolName(toolMap)
 		if toolName != "" && !isToolAllowed(toolName, cfg.AllowedTools) {
 			prunedNames = append(prunedNames, sanitizeHeaderToken(toolName))
-			if !slices.Contains(codes, "JG-CFG-101") {
-				codes = append(codes, "JG-CFG-101")
-			}
+			codes = config.AppendUniqueCode(codes, config.CodeCFGToolUnauthorized)
 			if isShadow {
 				kept = append(kept, item)
 			}
@@ -72,9 +70,7 @@ func SanitizeToolCallsSliceDetailed(rawTools []any, cfg config.WhitelistConfig, 
 			if argsStr, ok := fnMap["arguments"].(string); ok {
 				cleanedArgs, violated := sanitizeDomainsInText(argsStr, cfg.AllowedDomains, isShadow)
 				if violated {
-					if !slices.Contains(codes, "JG-CFG-103") {
-						codes = append(codes, "JG-CFG-103")
-					}
+					codes = config.AppendUniqueCode(codes, config.CodeCFGDomainBlocked)
 					if !isShadow {
 						fnMap["arguments"] = cleanedArgs
 						toolMap["function"] = fnMap
@@ -84,9 +80,7 @@ func SanitizeToolCallsSliceDetailed(rawTools []any, cfg config.WhitelistConfig, 
 				if argsBytes, err := json.Marshal(argsMap); err == nil {
 					cleanedArgs, violated := sanitizeDomainsInText(string(argsBytes), cfg.AllowedDomains, isShadow)
 					if violated {
-						if !slices.Contains(codes, "JG-CFG-103") {
-							codes = append(codes, "JG-CFG-103")
-						}
+						codes = config.AppendUniqueCode(codes, config.CodeCFGDomainBlocked)
 						if !isShadow {
 							var newMap map[string]any
 							if json.Unmarshal([]byte(cleanedArgs), &newMap) == nil {
@@ -133,7 +127,7 @@ func SanitizeOutputTextWithSession(sessionID, text, canaryToken string, cfg *con
 
 	// 1. Critical System Prompt Canary Leak Detection (JG-SEC-501)
 	if cfg.Guards.CanaryTokens.Enabled && canaryToken != "" && strings.Contains(text, canaryToken) {
-		codes = append(codes, "JG-SEC-501")
+		codes = config.AppendUniqueCode(codes, config.CodeSECCanaryLeak)
 		if cfg.Guards.CanaryTokens.TruncateStreamOnLeak && !isShadow {
 			return config.T(lang, config.MsgCanaryPrevented), codes, true
 		}
@@ -146,9 +140,7 @@ func SanitizeOutputTextWithSession(sessionID, text, canaryToken string, cfg *con
 		matches := reMarkdownImageURL.FindAllStringSubmatch(working, -1)
 		for _, m := range matches {
 			if len(m) >= 2 && !IsDomainAllowed(m[1], cfg.Whitelist.AllowedDomains) {
-				if !slices.Contains(codes, "JG-SEC-502") {
-					codes = append(codes, "JG-SEC-502")
-				}
+				codes = config.AppendUniqueCode(codes, config.CodeSECOutputSanitized)
 				if !isShadow {
 					working = strings.ReplaceAll(working, m[0], config.T(lang, config.MsgRestrictedImage))
 				}
@@ -158,9 +150,7 @@ func SanitizeOutputTextWithSession(sessionID, text, canaryToken string, cfg *con
 
 	// 3. Strip Executable Scripts (JG-SEC-502)
 	if cfg.Guards.OutputSanitizer.StripExecutableScripts && reExecutableScript.MatchString(working) {
-		if !slices.Contains(codes, "JG-SEC-502") {
-			codes = append(codes, "JG-SEC-502")
-		}
+		codes = config.AppendUniqueCode(codes, config.CodeSECOutputSanitized)
 		if !isShadow {
 			working = reExecutableScript.ReplaceAllString(working, config.T(lang, config.MsgRestrictedScript))
 		}
@@ -175,17 +165,13 @@ func SanitizeOutputTextWithSession(sessionID, text, canaryToken string, cfg *con
 	if cfg.Guards.PIIVault.Enabled && !cfg.Guards.PIIVault.RestoreSecrets {
 		replacement := config.T(lang, config.MsgRestrictedSecret)
 		if isShadow {
-			if _, leakedSecret := RedactSecretsInText(working, cfg.Guards.PIIVault, ""); leakedSecret {
-				if !slices.Contains(codes, "JG-SEC-503") {
-					codes = append(codes, "JG-SEC-503")
-				}
+			if _, leakedSecret := RedactSecretsInTextWithVault(sessionID, working, cfg.Guards.PIIVault, "", vault); leakedSecret {
+				codes = config.AppendUniqueCode(codes, config.CodeSECOutputDLP)
 			}
 		} else {
-			if redacted, leakedSecret := RedactSecretsInText(working, cfg.Guards.PIIVault, replacement); leakedSecret {
+			if redacted, leakedSecret := RedactSecretsInTextWithVault(sessionID, working, cfg.Guards.PIIVault, replacement, vault); leakedSecret {
 				working = redacted
-				if !slices.Contains(codes, "JG-SEC-503") {
-					codes = append(codes, "JG-SEC-503")
-				}
+				codes = config.AppendUniqueCode(codes, config.CodeSECOutputDLP)
 			}
 		}
 	}
@@ -214,7 +200,7 @@ func SanitizeOutputToolArgChunk(
 	var codes []string
 
 	if cfg.Guards.CanaryTokens.Enabled && canaryToken != "" && strings.Contains(text, canaryToken) {
-		codes = append(codes, "JG-SEC-501")
+		codes = config.AppendUniqueCode(codes, config.CodeSECCanaryLeak)
 		if cfg.Guards.CanaryTokens.TruncateStreamOnLeak && !isShadow {
 			return config.T(lang, config.MsgCanaryPrevented), codes, true
 		}
@@ -230,9 +216,7 @@ func SanitizeOutputToolArgChunk(
 		}
 		cleanedPEM, pemHit := StripStreamingPEM(working, pemState, pemRepl, true)
 		if pemHit {
-			if !slices.Contains(codes, "JG-SEC-503") {
-				codes = append(codes, "JG-SEC-503")
-			}
+			codes = config.AppendUniqueCode(codes, config.CodeSECOutputDLP)
 			if !isShadow {
 				working = cleanedPEM
 			}
@@ -248,15 +232,13 @@ func SanitizeOutputToolArgChunk(
 	if cfg.Guards.PIIVault.Enabled && !cfg.Guards.PIIVault.RestoreSecrets {
 		replacement := config.T(lang, config.MsgRestrictedSecret)
 		if isShadow {
-			if _, leakedSecret := RedactSecretsInText(working, cfg.Guards.PIIVault, ""); leakedSecret && !slices.Contains(codes, "JG-SEC-503") {
-				codes = append(codes, "JG-SEC-503")
+			if _, leakedSecret := RedactSecretsInTextWithVault(sessionID, working, cfg.Guards.PIIVault, "", vault); leakedSecret {
+				codes = config.AppendUniqueCode(codes, config.CodeSECOutputDLP)
 			}
 		} else {
-			if redacted, leakedSecret := RedactSecretsInText(working, cfg.Guards.PIIVault, replacement); leakedSecret {
+			if redacted, leakedSecret := RedactSecretsInTextWithVault(sessionID, working, cfg.Guards.PIIVault, replacement, vault); leakedSecret {
 				working = redacted
-				if !slices.Contains(codes, "JG-SEC-503") {
-					codes = append(codes, "JG-SEC-503")
-				}
+				codes = config.AppendUniqueCode(codes, config.CodeSECOutputDLP)
 			}
 		}
 	}
@@ -269,7 +251,7 @@ const maxOutputJSONDepth = 16
 func (e *Engine) sanitizeOutputJSONValue(val any, sessionID, canaryToken string, cfg *config.Config, out *OutputInspectionResult, depth int) (any, bool) {
 	isShadow := cfg.Core.Mode == "shadow"
 	if depth > maxOutputJSONDepth {
-		out.addOutputCode("JG-CFG-203")
+		out.addOutputCode(config.CodeCFGStructuralDepth)
 		if cfg.Core.Mode == "hard_block" {
 			out.Severity = "INTRUSION_ALERT"
 			if !isShadow {
@@ -294,7 +276,7 @@ func (e *Engine) sanitizeOutputJSONValue(val any, sessionID, canaryToken string,
 		if len(cfg.Whitelist.AllowedDomains) > 0 {
 			domCleaned, domViolated := SanitizeDomainsInText(cleaned, cfg.Whitelist.AllowedDomains, isShadow)
 			if domViolated {
-				out.addOutputCode("JG-CFG-103")
+				out.addOutputCode(config.CodeCFGDomainBlocked)
 				if !isShadow {
 					cleaned = domCleaned
 				}
@@ -628,7 +610,7 @@ func (e *Engine) SanitizeOutputJSON(body []byte, inboundRes InspectionResult, cf
 						if safeName != "" && !slices.Contains(out.PrunedToolNames, safeName) {
 							out.PrunedToolNames = append(out.PrunedToolNames, safeName)
 						}
-						out.addOutputCode("JG-CFG-101")
+						out.addOutputCode(config.CodeCFGToolUnauthorized)
 						if !isShadow {
 							blockMap["name"] = "unauthorized_tool_omitted"
 							blockMap["input"] = map[string]any{
@@ -676,7 +658,7 @@ func (e *Engine) SanitizeOutputJSON(body []byte, inboundRes InspectionResult, cf
 					if safeName != "" && !slices.Contains(out.PrunedToolNames, safeName) {
 						out.PrunedToolNames = append(out.PrunedToolNames, safeName)
 					}
-					out.addOutputCode("JG-CFG-101")
+					out.addOutputCode(config.CodeCFGToolUnauthorized)
 					if isShadow {
 						keptOut = append(keptOut, outMap)
 					} else {
@@ -750,10 +732,8 @@ func (r *OutputInspectionResult) addOutputCode(code string) {
 	if code == "" {
 		return
 	}
-	if !slices.Contains(r.Codes, code) {
-		r.Codes = append(r.Codes, code)
-	}
-	if strings.HasPrefix(code, "JG-SEC-") {
+	r.Codes = config.AppendUniqueCode(r.Codes, code)
+	if config.IsSecurityCode(code) {
 		r.Severity = "INTRUSION_ALERT"
 	} else if r.Severity == "" || r.Severity == "NONE" {
 		r.Severity = "CONFIG_WARNING"
@@ -766,7 +746,7 @@ func (r *OutputInspectionResult) finalizeOutputMode(mode string) {
 		r.Severity = "NONE"
 		return
 	}
-	if r.CanaryLeaked || (mode == "hard_block" && slices.Contains(r.Codes, "JG-CFG-203")) {
+	if r.CanaryLeaked || (mode == "hard_block" && slices.Contains(r.Codes, config.CodeCFGStructuralDepth)) {
 		r.Status = "BLOCKED"
 		r.Severity = "INTRUSION_ALERT"
 		return

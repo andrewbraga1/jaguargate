@@ -38,23 +38,51 @@ type MCPRequestContext struct {
 	IsResponse           bool
 }
 
-const JSONRPCInvalidRequestCode = -32600
+const (
+	JSONRPCVersion            = "2.0"
+	JSONRPCInvalidRequestCode = -32600
+
+	rpcKeyVersion    = "jsonrpc"
+	rpcKeyID         = "id"
+	rpcKeyMethod     = "method"
+	rpcKeyParams     = "params"
+	rpcKeyResult     = "result"
+	rpcKeyError      = "error"
+	rpcKeyName       = "name"
+	rpcKeyArguments  = "arguments"
+	rpcKeyServer     = "server"
+	rpcKeyURI        = "uri"
+	rpcKeyMeta       = "_meta"
+	rpcKeyContent    = "content"
+	rpcKeyContents   = "contents"
+	rpcKeyIsError    = "isError"
+	rpcKeyNextCursor = "nextCursor"
+	rpcKeyCode       = "code"
+	rpcKeyMessage    = "message"
+	rpcKeyData       = "data"
+	rpcKeyType       = "type"
+	rpcKeyMimeType   = "mimeType"
+	rpcKeyText       = "text"
+	rpcKeyResource   = "resource"
+
+	mcpMethodToolsCall = "tools/call"
+)
 
 // BuildJSONRPCErrorObject constructs a structured JSON-RPC 2.0 error envelope map.
 func BuildJSONRPCErrorObject(id any, code int, message string, data []string) map[string]any {
 	errObj := map[string]any{
-		"code":    code,
-		"message": message,
+		rpcKeyCode:    code,
+		rpcKeyMessage: message,
 	}
 	if len(data) > 0 {
-		errObj["data"] = data
+		errObj[rpcKeyData] = data
 	}
 	env := map[string]any{
-		"jsonrpc": "2.0",
-		"error":   errObj,
+		rpcKeyVersion: JSONRPCVersion,
+		rpcKeyError:   errObj,
 	}
 	if id != nil {
-		env["id"] = id
+		env[rpcKeyID] = id
 	}
 	return env
 }
@@ -122,9 +150,6 @@ func IsJSONRPCPayload(body []byte) bool {
 	if trimmed[0] != '{' && trimmed[0] != '[' {
 		return false
 	}
-	if !bytes.Contains(trimmed, []byte(`"jsonrpc"`)) {
-		return false
-	}
 
 	if trimmed[0] == '{' {
 		var obj map[string]any
@@ -164,26 +189,98 @@ func IsMCPRoutePath(routePath string, cfg *config.Config) bool {
 	return routeMatchesPrefix(strings.ToLower(p), "/mcp")
 }
 
+var (
+	rpcEnvelopeKeys        = []string{rpcKeyVersion, rpcKeyID, rpcKeyMethod, rpcKeyParams, rpcKeyResult, rpcKeyError}
+	rpcParamsKeys          = []string{rpcKeyName, rpcKeyArguments, rpcKeyServer, rpcKeyURI, rpcKeyMeta}
+	rpcResultKeys          = []string{rpcKeyContent, rpcKeyContents, rpcKeyIsError, rpcKeyNextCursor}
+	rpcErrorKeys           = []string{rpcKeyCode, rpcKeyMessage, rpcKeyData}
+	rpcErrorSkipKeys       = []string{rpcKeyCode}
+	rpcResourceSkipKeys    = []string{rpcKeyText, rpcKeyMimeType}
+	rpcContentItemSkipKeys = []string{rpcKeyType, rpcKeyMimeType, rpcKeyText, rpcKeyResource}
+)
+
+func getFoldKey(obj map[string]any, target string) (any, bool, bool) {
+	var val any
+	found := false
+	duplicate := false
+	for k, v := range obj {
+		if strings.EqualFold(k, target) {
+			if found {
+				duplicate = true
+			}
+			if !found || k == target {
+				val = v
+			}
+			found = true
+		}
+	}
+	return val, found, duplicate
+}
+
+func hasAnyFoldStringValue(obj map[string]any, target, expected string) bool {
+	for k, v := range obj {
+		if strings.EqualFold(k, target) {
+			if s, ok := v.(string); ok && s == expected {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func canonicalizeFoldKeys(obj map[string]any, canonicalKeys []string) (mutated bool, duplicate bool) {
+	if len(obj) == 0 {
+		return false, false
+	}
+	for _, target := range canonicalKeys {
+		var matchedKey string
+		count := 0
+		for k := range obj {
+			if strings.EqualFold(k, target) {
+				matchedKey = k
+				count++
+			}
+		}
+		if count > 1 {
+			duplicate = true
+			continue
+		}
+		if count == 1 && matchedKey != target {
+			obj[target] = obj[matchedKey]
+			delete(obj, matchedKey)
+			mutated = true
+		}
+	}
+	return mutated, duplicate
+}
+
 func isValidJSONRPCEnvelopeObject(obj map[string]any) bool {
 	if len(obj) == 0 {
 		return false
 	}
-	ver, ok := obj["jsonrpc"].(string)
-	if !ok || ver != "2.0" {
+	if !hasAnyFoldStringValue(obj, rpcKeyVersion, JSONRPCVersion) {
 		return false
 	}
 
-	if idVal, hasID := obj["id"]; hasID && idVal != nil {
+	_, _, dupVer := getFoldKey(obj, rpcKeyVersion)
+	idVal, hasID, dupID := getFoldKey(obj, rpcKeyID)
+	methodVal, hasMethod, dupMethod := getFoldKey(obj, rpcKeyMethod)
+	paramsVal, hasParams, dupParams := getFoldKey(obj, rpcKeyParams)
+	_, hasResult, dupResult := getFoldKey(obj, rpcKeyResult)
+	errVal, hasError, dupError := getFoldKey(obj, rpcKeyError)
+
+	if dupVer || dupID || dupMethod || dupParams || dupResult || dupError {
+		// Ambiguous duplicate case-variant JSON-RPC keys must stay on the MCP path so they are rejected/sanitized.
+		return hasMethod || hasResult || hasError
+	}
+
+	if hasID && idVal != nil {
 		switch idVal.(type) {
 		case string, float64:
 		default:
 			return false
 		}
 	}
-
-	methodVal, hasMethod := obj["method"]
-	_, hasResult := obj["result"]
-	errVal, hasError := obj["error"]
 
 	if hasMethod {
 		if hasResult || hasError {
@@ -193,7 +290,7 @@ func isValidJSONRPCEnvelopeObject(obj map[string]any) bool {
 		if !ok || strings.TrimSpace(methodStr) == "" {
 			return false
 		}
-		if paramsVal, hasParams := obj["params"]; hasParams && paramsVal != nil {
+		if hasParams && paramsVal != nil {
 			switch paramsVal.(type) {
 			case map[string]any, []any:
 			default:
@@ -212,7 +309,14 @@ func isValidJSONRPCEnvelopeObject(obj map[string]any) bool {
 		if !ok {
 			return false
 		}
-		if _, ok := errMap["code"].(float64); !ok {
+		codeVal, hasCode, dupCode := getFoldKey(errMap, rpcKeyCode)
+		if dupCode {
+			return true
+		}
+		if !hasCode {
+			return false
+		}
+		if _, ok := codeVal.(float64); !ok {
 			return false
 		}
 	}
@@ -330,7 +434,7 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 		serverAllowed, deniedLabel := evaluateServerAuthorization(reqCtx, trustedIDs, boundTarget, cfg)
 		if !serverAllowed {
 			res.ServerDenied = true
-			res.addCode("JG-CFG-102", cfg.Core.Mode == "hard_block")
+			res.addCode(config.CodeCFGMCPServerUnauthorized, cfg.Core.Mode == "hard_block")
 			if !isShadow && cfg.Core.Mode == "hard_block" {
 				res.Status = "BLOCKED"
 				res.Blocked = true
@@ -348,7 +452,7 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 
 	// 1b. On an explicit MCP route, non-JSON-RPC / invalid bodies must NOT degrade to LLM parser
 	if !reqCtx.IsResponse && reqCtx.ForceMCPRoute && !IsJSONRPCPayload(trimmed) {
-		res.addCode("JG-CFG-104", true)
+		res.addCode(config.CodeCFGProtocolInvalid, true)
 		subRes := ins.engine.InspectJSONPayloadWithSession(trimmed, sessionID, cfg)
 		ins.mergeEngineResult(&res, subRes)
 		if !isShadow {
@@ -381,7 +485,7 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 
 		modified := false
 		if len(batch) > maxBatch {
-			res.addCode("JG-CFG-202", false)
+			res.addCode(config.CodeCFGResourceLimit, false)
 			if !isShadow {
 				batch = batch[:maxBatch]
 				modified = true
@@ -405,7 +509,7 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 			}
 
 			// Mixed/non-JSON-RPC element inside a batch: inspect data and flag/omit in active modes
-			res.addCode("JG-CFG-104", reqCtx.ForceMCPRoute || cfg.Core.Mode == "hard_block")
+			res.addCode(config.CodeCFGProtocolInvalid, reqCtx.ForceMCPRoute || cfg.Core.Mode == "hard_block")
 			cleanedElem, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(rawElem, nil, sessionID, cfg)
 			ins.mergeEngineResult(&res, subRes)
 			if !isShadow {
@@ -448,7 +552,7 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 	modified, dropItem := ins.inspectSingleRPCObject(rpcObj, reqCtx, trustedIDs, boundTarget, sessionID, cfg, &res)
 	if dropItem && !isShadow {
 		rpcObj = BuildJSONRPCErrorObject(
-			rpcObj["id"],
+			rpcObj[rpcKeyID],
 			JSONRPCInvalidRequestCode,
 			config.T(cfg.Core.Language, config.MsgMCPCallOmitted),
 			res.Codes,
@@ -463,7 +567,7 @@ func (ins *Inspector) InspectPayloadWithContext(body []byte, reqCtx MCPRequestCo
 	}
 	if res.Blocked && !isShadow {
 		res.ModifiedBody = BuildJSONRPCErrorPayload(
-			rpcObj["id"],
+			rpcObj[rpcKeyID],
 			JSONRPCInvalidRequestCode,
 			config.T(cfg.Core.Language, config.MsgMCPPolicyBlocked),
 			res.Codes,
@@ -486,7 +590,7 @@ func payloadContainsRPCRequest(trimmed []byte) bool {
 		if err := json.Unmarshal(trimmed, &obj); err != nil {
 			return false
 		}
-		_, hasMethod := obj["method"]
+		_, hasMethod, _ := getFoldKey(obj, rpcKeyMethod)
 		return hasMethod
 	}
 	if trimmed[0] == '[' {
@@ -496,7 +600,7 @@ func payloadContainsRPCRequest(trimmed []byte) bool {
 		}
 		for _, elem := range arr {
 			if item, ok := elem.(map[string]any); ok {
-				if _, hasMethod := item["method"]; hasMethod {
+				if _, hasMethod, _ := getFoldKey(item, rpcKeyMethod); hasMethod {
 					return true
 				}
 			}
@@ -587,27 +691,49 @@ func (ins *Inspector) inspectSingleRPCObject(
 	isShadow := cfg.Core.Mode == "shadow"
 	modified := false
 
-	method, hasMethod := rpcObj["method"].(string)
+	envMut, envDup := canonicalizeFoldKeys(rpcObj, rpcEnvelopeKeys)
+	var pMut, pDup, rMut, rDup, eMut, eDup bool
+	if paramsMap, ok := rpcObj[rpcKeyParams].(map[string]any); ok {
+		pMut, pDup = canonicalizeFoldKeys(paramsMap, rpcParamsKeys)
+	}
+	if resMap, ok := rpcObj[rpcKeyResult].(map[string]any); ok {
+		rMut, rDup = canonicalizeFoldKeys(resMap, rpcResultKeys)
+	}
+	if errMap, ok := rpcObj[rpcKeyError].(map[string]any); ok {
+		eMut, eDup = canonicalizeFoldKeys(errMap, rpcErrorKeys)
+	}
+	if envDup || pDup || rDup || eDup {
+		res.addCode(config.CodeCFGProtocolInvalid, true)
+		res.PrunedCount++
+		_, subRes, _ := ins.engine.InspectArbitraryDataWithSession(rpcObj, nil, sessionID, cfg)
+		ins.mergeEngineResult(res, subRes)
+		return true, true
+	}
+	if (envMut || pMut || rMut || eMut) && !isShadow {
+		modified = true
+	}
+
+	method, hasMethod := rpcObj[rpcKeyMethod].(string)
 	if hasMethod && !isStandardMCPMethod(method) {
 		cleanedMethod, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(method, nil, sessionID, cfg)
 		ins.mergeEngineResult(res, subRes)
 		if !isShadow && subMod {
-			rpcObj["method"] = cleanedMethod
+			rpcObj[rpcKeyMethod] = cleanedMethod
 			modified = true
 		}
 	}
 
 	// A. Inspect MCP Request/Notification "params" across ALL methods (map or positional array)
-	if rawParams, hasParams := rpcObj["params"]; hasParams && rawParams != nil {
+	if rawParams, hasParams := rpcObj[rpcKeyParams]; hasParams && rawParams != nil {
 		switch params := rawParams.(type) {
 		case map[string]any:
 			if !reqCtx.IsResponse && cfg.IsMCPServerRestricted() {
-				if srvRaw, hasSrv := params["server"]; hasSrv {
+				if srvRaw, hasSrv := params[rpcKeyServer]; hasSrv {
 					srvName, ok := srvRaw.(string)
 					srvName = strings.TrimSpace(srvName)
 					if !ok || srvName == "" || !isMCPServerAllowed(srvName, cfg.Whitelist.AllowedMCPServers) ||
 						(boundTarget != "" && !matchesAnyIdentity(srvName, expandEndpointIdentities(boundTarget))) {
-						res.addCode("JG-CFG-102", false)
+						res.addCode(config.CodeCFGMCPServerUnauthorized, false)
 						res.PrunedCount++
 						return true, true
 					}
@@ -615,39 +741,39 @@ func (ins *Inspector) inspectSingleRPCObject(
 			}
 
 			var skipParamKeys []string
-			if method == "tools/call" {
-				toolName, _ := params["name"].(string)
+			if method == mcpMethodToolsCall {
+				toolName, _ := params[rpcKeyName].(string)
 				trimmedTool := strings.TrimSpace(toolName)
 				if cfg.Whitelist.EnforceToolWhitelist {
 					if trimmedTool == "" || !isMCPToolAllowed(trimmedTool, cfg.Whitelist.AllowedTools) {
-						res.addCode("JG-CFG-101", false)
+						res.addCode(config.CodeCFGToolUnauthorized, false)
 						res.PrunedCount++
 						return true, true
 					}
 				}
 				if trimmedTool != "" && isExplicitlyListedIdentifier(trimmedTool, cfg.Whitelist.AllowedTools) {
-					skipParamKeys = append(skipParamKeys, "name")
+					skipParamKeys = append(skipParamKeys, rpcKeyName)
 				}
 
-				if rawArgs, ok := params["arguments"]; ok {
+				if rawArgs, ok := params[rpcKeyArguments]; ok {
 					argsBytes, _ := marshalUnescaped(rawArgs)
 					if ins.breaker != nil && ins.breaker.CheckToolCallLoop(sessionID, trimmedTool, string(argsBytes), cfg.Whitelist.CircuitBreaker) {
-						res.addCode("JG-CFG-201", false)
+						res.addCode(config.CodeCFGLoopBreaker, false)
 						res.PrunedCount++
 						return true, true
 					}
 				}
 			}
 
-			if srvStr, ok := params["server"].(string); ok && isExplicitlyListedIdentifier(srvStr, cfg.Whitelist.AllowedMCPServers) {
-				skipParamKeys = append(skipParamKeys, "server")
+			if srvStr, ok := params[rpcKeyServer].(string); ok && isExplicitlyListedIdentifier(srvStr, cfg.Whitelist.AllowedMCPServers) {
+				skipParamKeys = append(skipParamKeys, rpcKeyServer)
 			}
 
 			// Inspect ALL applicable fields inside params (arguments, uri, _meta, messages, ref, etc.)
 			_, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(params, skipParamKeys, sessionID, cfg)
 			ins.mergeEngineResult(res, subRes)
 			if !isShadow && subMod {
-				rpcObj["params"] = params
+				rpcObj[rpcKeyParams] = params
 				modified = true
 			}
 
@@ -655,58 +781,58 @@ func (ins *Inspector) inspectSingleRPCObject(
 			cleanedSlice, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(params, nil, sessionID, cfg)
 			ins.mergeEngineResult(res, subRes)
 			if !isShadow && subMod {
-				rpcObj["params"] = cleanedSlice
+				rpcObj[rpcKeyParams] = cleanedSlice
 				modified = true
 			}
 		}
 	}
 
 	// B. Inspect MCP Response / External Resource Content ("result")
-	if rawResult, hasResult := rpcObj["result"]; hasResult && rawResult != nil && cfg.Network.MCP.SanitizeExternalResources {
+	if rawResult, hasResult := rpcObj[rpcKeyResult]; hasResult && rawResult != nil && cfg.Network.MCP.SanitizeExternalResources {
 		switch resultVal := rawResult.(type) {
 		case map[string]any:
-			if contents, ok := resultVal["contents"].([]any); ok {
+			if contents, ok := resultVal[rpcKeyContents].([]any); ok {
 				if ins.sanitizeMCPContentArray(contents, sessionID, cfg, res) {
-					resultVal["contents"] = contents
-					rpcObj["result"] = resultVal
+					resultVal[rpcKeyContents] = contents
+					rpcObj[rpcKeyResult] = resultVal
 					modified = true
 				}
 			}
-			if content, ok := resultVal["content"].([]any); ok {
+			if content, ok := resultVal[rpcKeyContent].([]any); ok {
 				if ins.sanitizeMCPContentArray(content, sessionID, cfg, res) {
-					resultVal["content"] = content
-					rpcObj["result"] = resultVal
+					resultVal[rpcKeyContent] = content
+					rpcObj[rpcKeyResult] = resultVal
 					modified = true
 				}
 			}
 			// Inspect structuredContent, messages, resources, _meta, and any additional result fields
 			_, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(
 				resultVal,
-				[]string{"contents", "content", "isError", "nextCursor"},
+				rpcResultKeys,
 				sessionID,
 				cfg,
 			)
 			ins.mergeEngineResult(res, subRes)
 			if !isShadow && subMod {
-				rpcObj["result"] = resultVal
+				rpcObj[rpcKeyResult] = resultVal
 				modified = true
 			}
 		default:
 			cleanedRes, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(resultVal, nil, sessionID, cfg)
 			ins.mergeEngineResult(res, subRes)
 			if !isShadow && subMod {
-				rpcObj["result"] = cleanedRes
+				rpcObj[rpcKeyResult] = cleanedRes
 				modified = true
 			}
 		}
 	}
 
 	// C. Inspect JSON-RPC error object fields (excluding numeric "code")
-	if errMap, ok := rpcObj["error"].(map[string]any); ok {
-		_, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(errMap, []string{"code"}, sessionID, cfg)
+	if errMap, ok := rpcObj[rpcKeyError].(map[string]any); ok {
+		_, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(errMap, rpcErrorSkipKeys, sessionID, cfg)
 		ins.mergeEngineResult(res, subRes)
 		if !isShadow && subMod {
-			rpcObj["error"] = errMap
+			rpcObj[rpcKeyError] = errMap
 			modified = true
 		}
 	}
@@ -714,7 +840,7 @@ func (ins *Inspector) inspectSingleRPCObject(
 	// D. Inspect any non-standard top-level extension fields on the JSON-RPC envelope
 	_, extRes, extMod := ins.engine.InspectArbitraryDataWithSession(
 		rpcObj,
-		[]string{"jsonrpc", "id", "method", "params", "result", "error"},
+		rpcEnvelopeKeys,
 		sessionID,
 		cfg,
 	)
@@ -736,35 +862,35 @@ func (ins *Inspector) sanitizeMCPContentArray(items []any, sessionID string, cfg
 			itemMod := false
 
 			// 1. Direct text item ({"type":"text","text":"..."})
-			if txt, ok := typedItem["text"].(string); ok && txt != "" {
+			if txt, ok := typedItem[rpcKeyText].(string); ok && txt != "" {
 				cleanedTxt, subRes, subMod := ins.engine.InspectExternalResourceText(txt, sessionID, cfg)
 				ins.mergeEngineResult(res, subRes)
 				if !isShadow && subMod {
-					typedItem["text"] = cleanedTxt
+					typedItem[rpcKeyText] = cleanedTxt
 					itemMod = true
 				}
 			}
 
 			// 2. Embedded MCP resource item ({"type":"resource","resource":{"uri":"...","text":"...","blob":"..."}})
-			if resMap, ok := typedItem["resource"].(map[string]any); ok {
+			if resMap, ok := typedItem[rpcKeyResource].(map[string]any); ok {
 				resMod := false
-				if rTxt, ok := resMap["text"].(string); ok && rTxt != "" {
+				if rTxt, ok := resMap[rpcKeyText].(string); ok && rTxt != "" {
 					cleanedRTxt, subRes, subMod := ins.engine.InspectExternalResourceText(rTxt, sessionID, cfg)
 					ins.mergeEngineResult(res, subRes)
 					if !isShadow && subMod {
-						resMap["text"] = cleanedRTxt
+						resMap[rpcKeyText] = cleanedRTxt
 						resMod = true
 					}
 				}
 				_, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(
 					resMap,
-					[]string{"text", "mimeType"},
+					rpcResourceSkipKeys,
 					sessionID,
 					cfg,
 				)
 				ins.mergeEngineResult(res, subRes)
 				if !isShadow && (resMod || subMod) {
-					typedItem["resource"] = resMap
+					typedItem[rpcKeyResource] = resMap
 					itemMod = true
 				}
 			}
@@ -772,7 +898,7 @@ func (ins *Inspector) sanitizeMCPContentArray(items []any, sessionID string, cfg
 			// 3. Additional content item fields (_meta, annotations, uri, data, description, etc.)
 			_, subRes, subMod := ins.engine.InspectArbitraryDataWithSession(
 				typedItem,
-				[]string{"type", "mimeType", "text", "resource"},
+				rpcContentItemSkipKeys,
 				sessionID,
 				cfg,
 			)
@@ -833,10 +959,8 @@ func (r *MCPInspectionResult) addCode(code string, isIntrusion bool) {
 	if code == "" {
 		return
 	}
-	if !slices.Contains(r.Codes, code) {
-		r.Codes = append(r.Codes, code)
-	}
-	if isIntrusion || strings.HasPrefix(code, "JG-SEC-") {
+	r.Codes = config.AppendUniqueCode(r.Codes, code)
+	if isIntrusion || config.IsSecurityCode(code) {
 		r.Severity = "INTRUSION_ALERT"
 	} else if r.Severity == "" || r.Severity == "NONE" {
 		r.Severity = "CONFIG_WARNING"

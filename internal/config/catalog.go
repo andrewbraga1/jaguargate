@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -33,6 +34,46 @@ const (
 	PlaceholderMediaRemoved         = "[JG-MEDIA-REMOVED]"
 	BlockedDomainSentinelURL        = "https://blocked.jaguargate.local/restricted"
 )
+
+// Canonical JaguarGate violation and telemetry event codes (single source of truth).
+const (
+	CodeSecPrefix = "JG-SEC-"
+
+	CodeCFGToolUnauthorized      = "JG-CFG-101"
+	CodeCFGMCPServerUnauthorized = "JG-CFG-102"
+	CodeCFGDomainBlocked         = "JG-CFG-103"
+	CodeCFGProtocolInvalid       = "JG-CFG-104"
+	CodeCFGLoopBreaker           = "JG-CFG-201"
+	CodeCFGResourceLimit         = "JG-CFG-202"
+	CodeCFGStructuralDepth       = "JG-CFG-203"
+
+	CodePIIMasked            = "JG-PII-301"
+	CodePIISensitiveWithheld = "JG-PII-302"
+
+	CodeSECPromptInjection = "JG-SEC-401"
+	CodeSECObfuscation     = "JG-SEC-402"
+	CodeSECMultimodal      = "JG-SEC-403"
+	CodeSECCanaryLeak      = "JG-SEC-501"
+	CodeSECOutputSanitized = "JG-SEC-502"
+	CodeSECOutputDLP       = "JG-SEC-503"
+
+	CodeEXTWasmWarning        = "JG-EXT-601"
+	CodeEXTStateDegraded      = "JG-EXT-602"
+	CodeNETUpstreamUnreachable = "JG-NET-502"
+)
+
+// IsSecurityCode reports whether an event code belongs to the security intrusion family (JG-SEC-*).
+func IsSecurityCode(code string) bool {
+	return strings.HasPrefix(code, CodeSecPrefix)
+}
+
+// AppendUniqueCode appends code to codes only if non-empty and not already present.
+func AppendUniqueCode(codes []string, code string) []string {
+	if code == "" || slices.Contains(codes, code) {
+		return codes
+	}
+	return append(codes, code)
+}
 
 // Message catalog keys for single-language output (EN default, PT-BR optional).
 const (
@@ -90,40 +131,40 @@ var messageCatalog = map[string]localizedTemplate{
 		PT: "Encerrando JaguarGate de forma graciosa...",
 	},
 	MsgCanaryPrevented: {
-		EN: "[RESTRICTED CONTENT: System Prompt Leak Prevented (JG-SEC-501)]",
-		PT: "[CONTEÚDO RESTRITO: Vazamento de System Prompt Bloqueado (JG-SEC-501)]",
+		EN: "[RESTRICTED CONTENT: System Prompt Leak Prevented (" + CodeSECCanaryLeak + ")]",
+		PT: "[CONTEÚDO RESTRITO: Vazamento de System Prompt Bloqueado (" + CodeSECCanaryLeak + ")]",
 	},
 	MsgCanaryHalted: {
-		EN: "[RESTRICTED CONTENT: System Prompt Leak Halted (JG-SEC-501)]",
-		PT: "[CONTEÚDO RESTRITO: Vazamento de System Prompt Interrompido (JG-SEC-501)]",
+		EN: "[RESTRICTED CONTENT: System Prompt Leak Halted (" + CodeSECCanaryLeak + ")]",
+		PT: "[CONTEÚDO RESTRITO: Vazamento de System Prompt Interrompido (" + CodeSECCanaryLeak + ")]",
 	},
 	MsgRestrictedImage: {
-		EN: "[RESTRICTED IMAGE (JG-SEC-502)]",
-		PT: "[IMAGEM RESTRITA (JG-SEC-502)]",
+		EN: "[RESTRICTED IMAGE (" + CodeSECOutputSanitized + ")]",
+		PT: "[IMAGEM RESTRITA (" + CodeSECOutputSanitized + ")]",
 	},
 	MsgRestrictedScript: {
-		EN: "[RESTRICTED SCRIPT (JG-SEC-502)]",
-		PT: "[SCRIPT RESTRITO (JG-SEC-502)]",
+		EN: "[RESTRICTED SCRIPT (" + CodeSECOutputSanitized + ")]",
+		PT: "[SCRIPT RESTRITO (" + CodeSECOutputSanitized + ")]",
 	},
 	MsgRestrictedSecret: {
-		EN: "[RESTRICTED SECRET LEAK (JG-SEC-503)]",
-		PT: "[VAZAMENTO DE SEGREDO RESTRITO (JG-SEC-503)]",
+		EN: "[RESTRICTED SECRET LEAK (" + CodeSECOutputDLP + ")]",
+		PT: "[VAZAMENTO DE SEGREDO RESTRITO (" + CodeSECOutputDLP + ")]",
 	},
 	MsgUnauthorizedToolOmit: {
-		EN: "[JaguarGate: Unauthorized tool call omitted by policy (JG-CFG-101)]",
-		PT: "[JaguarGate: Chamada de ferramenta não autorizada omitida pela política (JG-CFG-101)]",
+		EN: "[JaguarGate: Unauthorized tool call omitted by policy (" + CodeCFGToolUnauthorized + ")]",
+		PT: "[JaguarGate: Chamada de ferramenta não autorizada omitida pela política (" + CodeCFGToolUnauthorized + ")]",
 	},
 	MsgUnauthorizedToolError: {
-		EN: "JaguarGate: Unauthorized tool call omitted by policy (JG-CFG-101)",
-		PT: "JaguarGate: Chamada de ferramenta não autorizada omitida pela política (JG-CFG-101)",
+		EN: "JaguarGate: Unauthorized tool call omitted by policy (" + CodeCFGToolUnauthorized + ")",
+		PT: "JaguarGate: Chamada de ferramenta não autorizada omitida pela política (" + CodeCFGToolUnauthorized + ")",
 	},
 	MsgMCPServerUnauthorized: {
-		EN: "JaguarGate: MCP server %q is not authorized by security policy (JG-CFG-102)",
-		PT: "JaguarGate: Servidor MCP %q não autorizado pela política de segurança (JG-CFG-102)",
+		EN: "JaguarGate: MCP server %q is not authorized by security policy (" + CodeCFGMCPServerUnauthorized + ")",
+		PT: "JaguarGate: Servidor MCP %q não autorizado pela política de segurança (" + CodeCFGMCPServerUnauthorized + ")",
 	},
 	MsgMCPInvalidPayload: {
-		EN: "JaguarGate: Invalid or ambiguous non-JSON-RPC payload on MCP route (JG-CFG-104)",
-		PT: "JaguarGate: Payload não JSON-RPC inválido ou ambíguo em rota MCP (JG-CFG-104)",
+		EN: "JaguarGate: Invalid or ambiguous non-JSON-RPC payload on MCP route (" + CodeCFGProtocolInvalid + ")",
+		PT: "JaguarGate: Payload não JSON-RPC inválido ou ambíguo em rota MCP (" + CodeCFGProtocolInvalid + ")",
 	},
 	MsgMCPPolicyBlocked: {
 		EN: "JaguarGate: MCP security policy blocked request or response",
@@ -134,8 +175,8 @@ var messageCatalog = map[string]localizedTemplate{
 		PT: "JaguarGate: Chamada de ferramenta ou servidor MCP omitida pela política de segurança",
 	},
 	MsgUpstreamResponseTooLarge: {
-		EN: "JaguarGate: Upstream response payload exceeded configured size limit (JG-CFG-202)",
-		PT: "JaguarGate: Resposta do upstream excedeu o limite de tamanho configurado (JG-CFG-202)",
+		EN: "JaguarGate: Upstream response payload exceeded configured size limit (" + CodeCFGResourceLimit + ")",
+		PT: "JaguarGate: Resposta do upstream excedeu o limite de tamanho configurado (" + CodeCFGResourceLimit + ")",
 	},
 	MsgUpstreamUnreachable: {
 		EN: "JaguarGate could not reach upstream AI provider",
@@ -154,16 +195,16 @@ var messageCatalog = map[string]localizedTemplate{
 		PT: "Requisição bloqueada pela política do JaguarGate",
 	},
 	MsgGRPCUnauthenticated: {
-		EN: "JaguarGate: RPC / gRPC caller is unauthenticated (JG-SEC-401)",
-		PT: "JaguarGate: Chamador RPC / gRPC não autenticado (JG-SEC-401)",
+		EN: "JaguarGate: RPC / gRPC caller is unauthenticated (" + CodeSECPromptInjection + ")",
+		PT: "JaguarGate: Chamador RPC / gRPC não autenticado (" + CodeSECPromptInjection + ")",
 	},
 	MsgCanaryStreamError: {
-		EN: "JaguarGate: System Prompt Leak Halted (JG-SEC-501)",
-		PT: "JaguarGate: Vazamento de System Prompt Interrompido (JG-SEC-501)",
+		EN: "JaguarGate: System Prompt Leak Halted (" + CodeSECCanaryLeak + ")",
+		PT: "JaguarGate: Vazamento de System Prompt Interrompido (" + CodeSECCanaryLeak + ")",
 	},
 	MsgWarnEmptyMCPAllowlist: {
-		EN: `whitelist.allowed_mcp_servers is empty while MCP inspection is enabled: every MCP JSON-RPC request will be denied (JG-CFG-102). List the allowed servers, bind routes via network.mcp.routes/server_id, or set ["*"] to allow any configured destination.`,
-		PT: `whitelist.allowed_mcp_servers está vazia com a inspeção MCP habilitada: todas as requisições MCP JSON-RPC serão negadas (JG-CFG-102). Liste os servidores permitidos, vincule rotas em network.mcp.routes/server_id ou use ["*"] para liberar qualquer destino configurado.`,
+		EN: `whitelist.allowed_mcp_servers is empty while MCP inspection is enabled: every MCP JSON-RPC request will be denied (` + CodeCFGMCPServerUnauthorized + `). List the allowed servers, bind routes via network.mcp.routes/server_id, or set ["*"] to allow any configured destination.`,
+		PT: `whitelist.allowed_mcp_servers está vazia com a inspeção MCP habilitada: todas as requisições MCP JSON-RPC serão negadas (` + CodeCFGMCPServerUnauthorized + `). Liste os servidores permitidos, vincule rotas em network.mcp.routes/server_id ou use ["*"] para liberar qualquer destino configurado.`,
 	},
 	MsgWarnTrustClientMCPHeader: {
 		EN: "network.mcp.trust_client_server_header=true: X-MCP-Server is client-controlled; enable only behind a trusted edge that sets it.",

@@ -288,7 +288,7 @@ func (s *SSEInspector) handleSSELine(line string) {
 						tracker, exists := s.toolTrackers[tcIdx]
 						if !exists {
 							if len(s.toolTrackers) >= maxTrackersPerStream {
-								s.recordCode("JG-CFG-202")
+								s.recordCode(config.CodeCFGResourceLimit)
 								tracker = &streamToolCallTracker{isPruned: true}
 							} else {
 								tracker = &streamToolCallTracker{}
@@ -305,14 +305,14 @@ func (s *SSEInspector) handleSSELine(line string) {
 										tracker.isPruned = true
 										s.prunedTools++
 										s.recordPrunedToolName(nameStr)
-										s.recordCode("JG-CFG-101")
+										s.recordCode(config.CodeCFGToolUnauthorized)
 									}
 								}
 							}
 
 							if argsChunk, ok := fnMap["arguments"].(string); ok && argsChunk != "" {
 								if tracker.rawArgs.Len()+len(argsChunk) > maxToolArgsBytes {
-									s.recordCode("JG-CFG-202")
+									s.recordCode(config.CodeCFGResourceLimit)
 									tracker.isPruned = true
 									toolsMutated = true
 								} else {
@@ -339,7 +339,7 @@ func (s *SSEInspector) handleSSELine(line string) {
 									if violated || tracker.domainFail {
 										if !tracker.domainFail {
 											tracker.domainFail = true
-											s.recordCode("JG-CFG-103")
+											s.recordCode(config.CodeCFGDomainBlocked)
 										}
 										if !isShadow {
 											cleanedChunk, vChunk := guards.SanitizeDomainsInText(workingChunk, s.cfg.Whitelist.AllowedDomains, isShadow)
@@ -431,11 +431,11 @@ func (s *SSEInspector) handleSSELine(line string) {
 					tracker.isPruned = true
 					s.prunedTools++
 					s.recordPrunedToolName(toolName)
-					s.recordCode("JG-CFG-101")
+					s.recordCode(config.CodeCFGToolUnauthorized)
 				}
 				if _, exists := s.toolTrackers[idx]; !exists {
 					if len(s.toolTrackers) >= maxTrackersPerStream {
-						s.recordCode("JG-CFG-202")
+						s.recordCode(config.CodeCFGResourceLimit)
 						tracker.isPruned = true
 					} else {
 						s.toolTrackers[idx] = tracker
@@ -485,7 +485,7 @@ func (s *SSEInspector) handleSSELine(line string) {
 				tracker, exists := s.toolTrackers[idx]
 				if !exists && len(s.toolTrackers) >= maxTrackersPerStream {
 					// Enforce per-stream tracker ceiling regardless of mode (including shadow)
-					s.recordCode("JG-CFG-202")
+					s.recordCode(config.CodeCFGResourceLimit)
 					if !isShadow {
 						s.pendingEventLine = ""
 						return
@@ -509,7 +509,7 @@ func (s *SSEInspector) handleSSELine(line string) {
 					}
 					if exists {
 						if tracker.rawArgs.Len()+len(partialJSON) > maxToolArgsBytes {
-							s.recordCode("JG-CFG-202")
+							s.recordCode(config.CodeCFGResourceLimit)
 							tracker.isPruned = true
 							if !isShadow {
 								s.pendingEventLine = ""
@@ -526,7 +526,7 @@ func (s *SSEInspector) handleSSELine(line string) {
 							if violated || tracker.domainFail {
 								if !tracker.domainFail {
 									tracker.domainFail = true
-									s.recordCode("JG-CFG-103")
+									s.recordCode(config.CodeCFGDomainBlocked)
 								}
 								if !isShadow {
 									cleanedChunk, vChunk := guards.SanitizeDomainsInText(workingJSON, s.cfg.Whitelist.AllowedDomains, isShadow)
@@ -765,7 +765,7 @@ func (s *SSEInspector) inspectStreamFragment(fragment string) (string, bool) {
 		}
 		cleanedPEM, pemHit := guards.StripStreamingPEM(combined, &s.pemState, pemRepl, false)
 		if pemHit {
-			s.recordCode("JG-SEC-503")
+			s.recordCode(config.CodeSECOutputDLP)
 			if !isShadow {
 				combined = cleanedPEM
 			}
@@ -1154,10 +1154,8 @@ func (s *SSEInspector) recordCode(code string) {
 	if code == "" {
 		return
 	}
-	if !slices.Contains(s.codes, code) {
-		s.codes = append(s.codes, code)
-	}
-	if strings.HasPrefix(code, "JG-SEC-") {
+	s.codes = config.AppendUniqueCode(s.codes, code)
+	if config.IsSecurityCode(code) {
 		s.severity = "INTRUSION_ALERT"
 	} else if s.severity == "" || s.severity == "NONE" {
 		s.severity = "CONFIG_WARNING"

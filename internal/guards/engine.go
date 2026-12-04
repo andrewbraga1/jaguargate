@@ -556,7 +556,7 @@ func (e *Engine) inspectSchemaMap(m map[string]any, sessionID string, cfg *confi
 func (e *Engine) inspectSchemaMapCtx(m map[string]any, ctx schemaWalkContext, sessionID string, cfg *config.Config, res *InspectionResult, depth int) bool {
 	isShadow := cfg.Core.Mode == "shadow"
 	if depth > maxSchemaInspectionDepth {
-		res.addCode("JG-CFG-203", false)
+		res.addCode(config.CodeCFGStructuralDepth, false)
 		if cfg.Core.Mode == "hard_block" {
 			res.Severity = "INTRUSION_ALERT"
 			return false
@@ -651,7 +651,7 @@ func (e *Engine) inspectSchemaMapCtx(m map[string]any, ctx schemaWalkContext, se
 			if len(cfg.Whitelist.AllowedDomains) > 0 {
 				domCleaned, domViolated := sanitizeDomainsInText(cleaned, cfg.Whitelist.AllowedDomains, isShadow)
 				if domViolated {
-					res.addCode("JG-CFG-103", false)
+					res.addCode(config.CodeCFGDomainBlocked, false)
 					cleaned = domCleaned
 				}
 			}
@@ -677,7 +677,7 @@ func (e *Engine) inspectSchemaMapCtx(m map[string]any, ctx schemaWalkContext, se
 func (e *Engine) inspectSchemaSlice(s []any, sessionID string, cfg *config.Config, res *InspectionResult, depth int) bool {
 	isShadow := cfg.Core.Mode == "shadow"
 	if depth > maxSchemaInspectionDepth {
-		res.addCode("JG-CFG-203", false)
+		res.addCode(config.CodeCFGStructuralDepth, false)
 		if cfg.Core.Mode == "hard_block" {
 			res.Severity = "INTRUSION_ALERT"
 			return false
@@ -759,7 +759,7 @@ func (e *Engine) InspectArbitraryDataWithSession(val any, skipTopKeys []string, 
 		if len(cfg.Whitelist.AllowedDomains) > 0 {
 			domCleaned, domViolated := sanitizeDomainsInText(cleaned, cfg.Whitelist.AllowedDomains, isShadow)
 			if domViolated {
-				res.addCode("JG-CFG-103", false)
+				res.addCode(config.CodeCFGDomainBlocked, false)
 				cleaned = domCleaned
 			}
 		}
@@ -796,7 +796,7 @@ func (e *Engine) InspectExternalResourceText(text, sessionID string, cfg *config
 	if len(cfg.Whitelist.AllowedDomains) > 0 {
 		domCleaned, domViolated := sanitizeDomainsInText(cleaned, cfg.Whitelist.AllowedDomains, isShadow)
 		if domViolated {
-			res.addCode("JG-CFG-103", false)
+			res.addCode(config.CodeCFGDomainBlocked, false)
 			cleaned = domCleaned
 		}
 	}
@@ -814,7 +814,7 @@ func (e *Engine) inspectArbitraryJSONMap(m map[string]any, sessionID string, cfg
 func (e *Engine) inspectMapFieldsExcluding(m map[string]any, skipKeys []string, sessionID string, cfg *config.Config, res *InspectionResult, depth int) bool {
 	isShadow := cfg.Core.Mode == "shadow"
 	if depth > maxJSONInspectionDepth {
-		res.addCode("JG-CFG-203", false)
+		res.addCode(config.CodeCFGStructuralDepth, false)
 		if cfg.Core.Mode == "hard_block" {
 			res.Severity = "INTRUSION_ALERT"
 			return false
@@ -845,7 +845,7 @@ func (e *Engine) inspectMapFieldsExcluding(m map[string]any, skipKeys []string, 
 			if len(cfg.Whitelist.AllowedDomains) > 0 {
 				domCleaned, domViolated := sanitizeDomainsInText(cleaned, cfg.Whitelist.AllowedDomains, isShadow)
 				if domViolated {
-					res.addCode("JG-CFG-103", false)
+					res.addCode(config.CodeCFGDomainBlocked, false)
 					cleaned = domCleaned
 				}
 			}
@@ -871,7 +871,7 @@ func (e *Engine) inspectMapFieldsExcluding(m map[string]any, skipKeys []string, 
 func (e *Engine) inspectArbitraryJSONSlice(s []any, sessionID string, cfg *config.Config, res *InspectionResult, depth int) bool {
 	isShadow := cfg.Core.Mode == "shadow"
 	if depth > maxJSONInspectionDepth {
-		res.addCode("JG-CFG-203", false)
+		res.addCode(config.CodeCFGStructuralDepth, false)
 		if cfg.Core.Mode == "hard_block" {
 			res.Severity = "INTRUSION_ALERT"
 			return false
@@ -898,7 +898,7 @@ func (e *Engine) inspectArbitraryJSONSlice(s []any, sessionID string, cfg *confi
 			if len(cfg.Whitelist.AllowedDomains) > 0 {
 				domCleaned, domViolated := sanitizeDomainsInText(cleaned, cfg.Whitelist.AllowedDomains, isShadow)
 				if domViolated {
-					res.addCode("JG-CFG-103", false)
+					res.addCode(config.CodeCFGDomainBlocked, false)
 					cleaned = domCleaned
 				}
 			}
@@ -955,13 +955,13 @@ func (e *Engine) inspectTextSegment(sessionID, text, role string, cfg *config.Co
 	}
 
 	if deob.WasObfuscated && (hiddenInjection || deob.CleanedText != text) {
-		codes = append(codes, "JG-SEC-402")
+		codes = append(codes, config.CodeSECObfuscation)
 		intruded = true
 	}
 
 	// 3. Direct & Indirect Prompt Injection check (RE2 O(n))
 	if e.matchesPromptInjection(workingText, cfg.Guards.PromptInjection) || hiddenInjection {
-		codes = append(codes, "JG-SEC-401")
+		codes = append(codes, config.CodeSECPromptInjection)
 		intruded = true
 		if !isShadow {
 			workingText = e.neutralizePromptInjection(workingText, cfg.Guards.PromptInjection)
@@ -1006,10 +1006,8 @@ func (r *InspectionResult) addCode(code string, isIntrusion bool) {
 	if code == "" {
 		return
 	}
-	if !slices.Contains(r.Codes, code) {
-		r.Codes = append(r.Codes, code)
-	}
-	if isIntrusion || strings.HasPrefix(code, "JG-SEC-") {
+	r.Codes = config.AppendUniqueCode(r.Codes, code)
+	if isIntrusion || config.IsSecurityCode(code) {
 		r.Severity = "INTRUSION_ALERT"
 	} else if r.Severity == "NONE" {
 		r.Severity = "CONFIG_WARNING"

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -162,9 +161,16 @@ func (v *PIIVault) MaskTextWithSessionChecked(sessionID, input string, cfg confi
 	hasSecret := false
 	var extraCodes []string
 	var persistErr error
+	localIssued := make(map[string]struct{})
+	isIssued := func(tok string) bool {
+		if _, ok := localIssued[tok]; ok {
+			return true
+		}
+		return v.HasIssuedToken(sessionID, tok)
+	}
 
 	replaceEntity := func(re *regexp.Regexp, label string, isSecret bool, validator func(string) bool) {
-		out = replaceOutsideVaultTokens(out, re, func(match string) string {
+		out = replaceOutsideVaultTokens(out, re, isIssued, func(match string) string {
 			if validator != nil && !validator(match) {
 				return match
 			}
@@ -178,17 +184,16 @@ func (v *PIIVault) MaskTextWithSessionChecked(sessionID, input string, cfg confi
 				return match
 			}
 			token, warnCode, err := v.storeValue(sessionID, label, match, isSecret, ttl)
-			if warnCode != "" && !slices.Contains(extraCodes, warnCode) {
-				extraCodes = append(extraCodes, warnCode)
-			}
+			extraCodes = config.AppendUniqueCode(extraCodes, warnCode)
 			if err != nil {
 				if persistErr == nil {
 					persistErr = err
 				}
-				if !slices.Contains(extraCodes, "JG-EXT-602") {
-					extraCodes = append(extraCodes, "JG-EXT-602")
-				}
+				extraCodes = config.AppendUniqueCode(extraCodes, config.CodeEXTStateDegraded)
 				return config.PlaceholderVaultUnavailable
+			}
+			if token != "" {
+				localIssued[token] = struct{}{}
 			}
 			return token
 		})
@@ -225,10 +230,10 @@ func (v *PIIVault) MaskTextWithSessionChecked(sessionID, input string, cfg confi
 
 	var codes []string
 	if hasPII {
-		codes = append(codes, "JG-PII-301")
+		codes = append(codes, config.CodePIIMasked)
 	}
 	if hasSecret {
-		codes = append(codes, "JG-PII-302")
+		codes = append(codes, config.CodePIISensitiveWithheld)
 	}
 	codes = append(codes, extraCodes...)
 
@@ -315,6 +320,37 @@ func (v *PIIVault) restoreInternal(sessionID, output string, restoreSecrets, jso
 	})
 }
 
+// HasIssuedToken reports whether token is an unexpired placeholder genuinely issued by this vault
+// for sessionID (checking L1 memory and, when configured, L2 external state).
+func (v *PIIVault) HasIssuedToken(sessionID, token string) bool {
+	if v == nil || token == "" {
+		return false
+	}
+	if sessionID == "" {
+		sessionID = "default_session"
+	}
+	now := v.now()
+	v.mu.RLock()
+	entry, exists := v.entries[token]
+	ext := v.extStore
+	v.mu.RUnlock()
+
+	if exists {
+		return now.Before(entry.expiresAt) && entry.sessionID == sessionID
+	}
+	if ext != nil {
+		if val, _, err := ext.Get(token); err == nil && val != "" {
+			if env, ok := decodeVaultEnvelope(token, val); ok {
+				if env.ExpiresAtUnixNano > 0 && !now.Before(time.Unix(0, env.ExpiresAtUnixNano)) {
+					return false
+				}
+				return env.SessionID == sessionID
+			}
+		}
+	}
+	return false
+}
+
 func (v *PIIVault) storeValue(sessionID, label, rawValue string, isSecret bool, ttl time.Duration) (string, string, error) {
 	now := v.now()
 	expiresAt := now.Add(ttl)
@@ -344,7 +380,7 @@ func (v *PIIVault) storeValue(sessionID, label, rawValue string, isSecret bool, 
 		}
 		envBytes, err := json.Marshal(env)
 		if err != nil {
-			return "", "JG-EXT-602", err
+			return "", config.CodeEXTStateDegraded, err
 		}
 		var storeErr error
 		warnCode, storeErr = ext.Set(token, string(envBytes), ttl)
@@ -507,18 +543,30 @@ func isValidLuhn(raw string) bool {
 // RedactSecretsInText performs active output DLP scanning for spontaneous/unmapped secrets
 // emitted by the LLM (AWS keys, API secrets, JWTs, private key headers, and custom is_secret patterns).
 func RedactSecretsInText(text string, cfg config.PIIVaultConfig, replacement string) (string, bool) {
+	return RedactSecretsInTextWithVault("", text, cfg, replacement, nil)
+}
+
+// RedactSecretsInTextWithVault performs active output DLP scanning while preserving only genuine
+// unexpired tokens issued by vault for sessionID; forged placeholder-like strings are scanned normally.
+func RedactSecretsInTextWithVault(sessionID, text string, cfg config.PIIVaultConfig, replacement string, vault *PIIVault) (string, bool) {
 	if !cfg.Enabled || text == "" {
 		return text, false
 	}
 
 	out := text
 	found := false
+	var isIssued func(string) bool
+	if vault != nil {
+		isIssued = func(tok string) bool {
+			return vault.HasIssuedToken(sessionID, tok)
+		}
+	}
 
 	apply := func(re *regexp.Regexp) {
 		if re == nil {
 			return
 		}
-		out = replaceOutsideVaultTokens(out, re, func(match string) string {
+		out = replaceOutsideVaultTokens(out, re, isIssued, func(match string) string {
 			found = true
 			if replacement != "" {
 				return replacement
@@ -547,17 +595,29 @@ func RedactSecretsInText(text string, cfg config.PIIVaultConfig, replacement str
 	return out, found
 }
 
-// replaceOutsideVaultTokens executes re.ReplaceAllStringFunc exclusively on text spans outside
-// already-generated <JG_PII_...> placeholders so unanchored or numeric custom patterns never
-// match or corrupt JaguarGate's own vault tokens.
-func replaceOutsideVaultTokens(s string, re *regexp.Regexp, fn func(string) string) string {
-	if re == nil || s == "" {
-		return s
+// replaceOutsideVaultTokens executes re.ReplaceAllStringFunc on s while preserving only
+// substrings matching <JG_PII_...> that are verified by isIssuedToken as genuinely issued
+// by the vault. Unverified/forged placeholder-like substrings are inspected normally.
+func replaceOutsideVaultTokens(s string, re *regexp.Regexp, isIssuedToken func(string) bool, fn func(string) string) string {
+	if re == nil || s == "" || isIssuedToken == nil {
+		if re == nil || s == "" {
+			return s
+		}
+		return re.ReplaceAllStringFunc(s, fn)
 	}
 	if !strings.Contains(s, "\x3cJG_PII_") {
 		return re.ReplaceAllStringFunc(s, fn)
 	}
-	tokSpans := reVaultToken.FindAllStringIndex(s, -1)
+	rawSpans := reVaultToken.FindAllStringIndex(s, -1)
+	if len(rawSpans) == 0 {
+		return re.ReplaceAllStringFunc(s, fn)
+	}
+	tokSpans := make([][]int, 0, len(rawSpans))
+	for _, sp := range rawSpans {
+		if isIssuedToken(s[sp[0]:sp[1]]) {
+			tokSpans = append(tokSpans, sp)
+		}
+	}
 	if len(tokSpans) == 0 {
 		return re.ReplaceAllStringFunc(s, fn)
 	}

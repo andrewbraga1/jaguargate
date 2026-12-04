@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -174,9 +173,7 @@ func (cb *CircuitBreaker) FilterLoopingToolCalls(sessionID string, rawTools []an
 		name, args := extractNameAndArgs(toolMap)
 		if cb.CheckToolCallLoop(sessionID, name, args, cfg) {
 			pruned++
-			if !slices.Contains(codes, "JG-CFG-201") {
-				codes = append(codes, "JG-CFG-201")
-			}
+			codes = config.AppendUniqueCode(codes, config.CodeCFGLoopBreaker)
 			if isShadow {
 				kept = append(kept, item)
 			}

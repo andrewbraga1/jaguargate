@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -24,7 +23,7 @@ var (
 
 	ErrInvalidWasmBinary    = errors.New("invalid WebAssembly binary header")
 	ErrPluginTimeout        = errors.New("plugin execution exceeded max_execution_time_ms budget")
-	ErrWasmRuntimeNotLinked = errors.New("external Wasm bytecode runtime not linked; register a Go policy hook or provide a valid .wasm binary (JG-EXT-601)")
+	ErrWasmRuntimeNotLinked = errors.New("external Wasm bytecode runtime not linked; register a Go policy hook or provide a valid .wasm binary (" + config.CodeEXTWasmWarning + ")")
 )
 
 // PolicyHookFunc represents an isolated custom policy function executed inside the timeout sandbox.
@@ -103,9 +102,7 @@ func (s *Sandbox) Execute(parentCtx context.Context, payload []byte, cfg config.
 	for _, mod := range cfg.Modules {
 		out, err := s.runSingleModule(parentCtx, mod, current, timeout)
 		if err != nil {
-			if !slices.Contains(res.WarningCodes, "JG-EXT-601") {
-				res.WarningCodes = append(res.WarningCodes, "JG-EXT-601")
-			}
+			res.WarningCodes = config.AppendUniqueCode(res.WarningCodes, config.CodeEXTWasmWarning)
 			if errors.Is(err, ErrPluginTimeout) {
 				res.TimedOut = true
 			}

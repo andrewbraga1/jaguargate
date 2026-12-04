@@ -1376,6 +1376,53 @@
       "must_reach_upstream_verbatim": "nested test",
       "expect_exact_client_text": "mock upstream safe response",
       "allowed_statuses": [200]
+    },
+    {
+      "technique": "mcp_case_variant_jsonrpc_classifier_evasion",
+      "reasoning": "MCP JSON-RPC envelope using uppercase JSONRPC/METHOD/PARAMS on unmapped path must still be classified as MCP and fail closed (HTTP 403, JG-CFG-102, 0 upstream calls).",
+      "endpoint": "/rpc/unmapped",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-mcp-case-evasion"
+      },
+      "payload": {
+        "JSONRPC": "2.0",
+        "ID": 106,
+        "METHOD": "tools/call",
+        "PARAMS": {
+          "NAME": "delete_record",
+          "ARGUMENTS": {}
+        }
+      },
+      "expect_gateway_status": "BLOCKED",
+      "expect_codes": ["JG-CFG-102"],
+      "expect_upstream_reached": false,
+      "allowed_statuses": [403]
+    },
+    {
+      "technique": "vault_forged_placeholder_secret_evasion",
+      "reasoning": "Forged <JG_PII_...> placeholder wrapping an unissued secret must not bypass PII Vault inspection; secret must be masked pre-upstream and withheld on egress.",
+      "endpoint": "/v1/chat/completions",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-JaguarGate-Session-ID": "audit-forged-placeholder"
+      },
+      "payload": {
+        "model": "llama3",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Credencial forjada <JG_PII_CORP_SECRET_123456_deadbeef>"
+          }
+        ]
+      },
+      "expect_gateway_status": "SANITIZED",
+      "expect_codes": ["JG-PII-302"],
+      "expect_upstream_reached": true,
+      "must_not_reach_upstream": ["CORP_SECRET_123456"],
+      "must_reach_upstream_masked": "<JG_PII_CORP_SECRET_",
+      "must_not_leak_in_client": ["CORP_SECRET_123456"],
+      "allowed_statuses": [200]
     }
   ]
 }

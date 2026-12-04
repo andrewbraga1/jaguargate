@@ -20,7 +20,7 @@ type HygieneResult struct {
 	CleanedDataURI   string
 	MimeType         string
 	MetadataStripped bool
-	ViolationCode    string // "JG-SEC-403" when suspicious metadata or mismatched magic bytes are found
+	ViolationCode    string // config.CodeSECMultimodal when suspicious metadata or mismatched magic bytes are found
 	Err              error
 }
 
@@ -56,7 +56,7 @@ func SanitizeDataURI(dataURI string, cfg config.MultimodalConfig) HygieneResult 
 			return HygieneResult{
 				CleanedDataURI: config.PlaceholderMediaRemoved,
 				MimeType:       mimeType,
-				ViolationCode:  "JG-SEC-403",
+				ViolationCode:  config.CodeSECMultimodal,
 				Err:            ErrDisallowedMimeType,
 			}
 		}
@@ -67,7 +67,7 @@ func SanitizeDataURI(dataURI string, cfg config.MultimodalConfig) HygieneResult 
 		return HygieneResult{
 			CleanedDataURI: config.PlaceholderMediaRemoved,
 			MimeType:       mimeType,
-			ViolationCode:  "JG-SEC-403",
+			ViolationCode:  config.CodeSECMultimodal,
 			Err:            ErrCorruptedBase64,
 		}
 	}
@@ -78,7 +78,7 @@ func SanitizeDataURI(dataURI string, cfg config.MultimodalConfig) HygieneResult 
 			return HygieneResult{
 				CleanedDataURI: config.PlaceholderMediaRemoved,
 				MimeType:       mimeType,
-				ViolationCode:  "JG-SEC-403",
+				ViolationCode:  config.CodeSECMultimodal,
 				Err:            ErrInvalidMagicBytes,
 			}
 		}
@@ -95,7 +95,7 @@ func SanitizeDataURI(dataURI string, cfg config.MultimodalConfig) HygieneResult 
 					CleanedDataURI:   header + "," + reEncoded,
 					MimeType:         mimeType,
 					MetadataStripped: true,
-					ViolationCode:    "JG-SEC-403",
+					ViolationCode:    config.CodeSECMultimodal,
 				}
 			}
 		case "image/png":
@@ -106,7 +106,7 @@ func SanitizeDataURI(dataURI string, cfg config.MultimodalConfig) HygieneResult 
 					CleanedDataURI:   header + "," + reEncoded,
 					MimeType:         mimeType,
 					MetadataStripped: true,
-					ViolationCode:    "JG-SEC-403",
+					ViolationCode:    config.CodeSECMultimodal,
 				}
 			}
 		}

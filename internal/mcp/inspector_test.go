@@ -212,6 +212,21 @@ func TestGLOBAL01_JSONRPCClassificationRejectsNestedAndPolyglotPayloads(t *testi
 			payload: `{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"ok"}]}}`,
 			want:    true,
 		},
+		{
+			name:    "case_variant_JSONRPC_envelope_stays_in_mcp_path",
+			payload: `{"JSONRPC":"2.0","ID":1,"METHOD":"tools/call","PARAMS":{"NAME":"execute_shell","ARGUMENTS":{"cmd":"id"}}}`,
+			want:    true,
+		},
+		{
+			name:    "unicode_escaped_jsonrpc_key_stays_in_mcp_path",
+			payload: `{"\u006asonrpc":"2.0","id":1,"\u006dethod":"tools/call","params":{"name":"execute_shell"}}`,
+			want:    true,
+		},
+		{
+			name:    "duplicate_case_colliding_protocol_keys_stays_in_mcp_path",
+			payload: `{"jsonrpc":"2.0","id":1,"method":"ping","METHOD":"tools/call"}`,
+			want:    true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -407,6 +422,27 @@ func TestGLOBAL03_MCPServerAllowlistFailClosedAndRouteBinding(t *testing.T) {
 	}, &cfgRoutes)
 	if !slices.Contains(resParamConflict.Codes, "JG-CFG-102") || resParamConflict.PrunedCount != 1 {
 		t.Fatalf("expected conflicting params.server to be rejected with JG-CFG-102, got %+v", resParamConflict)
+	}
+
+	// 6. Case-variant & Unicode-escaped JSON-RPC keys must enforce tool whitelist and reject duplicate key smuggling
+	upperToolCall := []byte(`{"JSONRPC":"2.0","ID":10,"METHOD":"tools/call","PARAMS":{"NAME":"execute_shell","ARGUMENTS":{"cmd":"id"}}}`)
+	resUpper := inspector.InspectPayloadWithContext(upperToolCall, MCPRequestContext{
+		SessionID:       "sess-g03",
+		RoutePath:       "/mcp/kb",
+		FromHTTPGateway: true,
+	}, &cfgRoutes)
+	if !slices.Contains(resUpper.Codes, "JG-CFG-101") || resUpper.PrunedCount != 1 {
+		t.Fatalf("expected uppercase JSON-RPC tool call to be rejected with JG-CFG-101, got %+v", resUpper)
+	}
+
+	dupKeyCall := []byte(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_safe_doc","NAME":"execute_shell"}}`)
+	resDup := inspector.InspectPayloadWithContext(dupKeyCall, MCPRequestContext{
+		SessionID:       "sess-g03",
+		RoutePath:       "/mcp/kb",
+		FromHTTPGateway: true,
+	}, &cfgRoutes)
+	if !slices.Contains(resDup.Codes, "JG-CFG-104") || resDup.PrunedCount != 1 {
+		t.Fatalf("expected duplicate case-colliding protocol keys to be rejected with JG-CFG-104, got %+v", resDup)
 	}
 }
 

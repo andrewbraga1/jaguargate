@@ -141,16 +141,16 @@ func (s *HybridStore) Set(key, value string, ttl time.Duration) (string, error) 
 		if s.redisAddr == "" {
 			if s.failOpen {
 				s.setL1(key, storedVal, ttl)
-				return "JG-EXT-602", nil
+				return config.CodeEXTStateDegraded, nil
 			}
-			return "JG-EXT-602", ErrRedisUnavailable
+			return config.CodeEXTStateDegraded, ErrRedisUnavailable
 		}
 		if err := s.redisPSetEx(key, storedVal, ttl); err != nil {
 			if s.failOpen {
 				s.setL1(key, storedVal, ttl)
-				return "JG-EXT-602", nil
+				return config.CodeEXTStateDegraded, nil
 			}
-			return "JG-EXT-602", err
+			return config.CodeEXTStateDegraded, err
 		}
 		s.setL1(key, storedVal, ttl)
 		return "", nil
@@ -177,9 +177,9 @@ func (s *HybridStore) Get(key string) (string, string, error) {
 	if s.driver == "redis" {
 		if s.redisAddr == "" {
 			if s.failOpen {
-				return "", "JG-EXT-602", ErrKeyNotFound
+				return "", config.CodeEXTStateDegraded, ErrKeyNotFound
 			}
-			return "", "JG-EXT-602", ErrRedisUnavailable
+			return "", config.CodeEXTStateDegraded, ErrRedisUnavailable
 		}
 		raw, remTTL, hasRemTTL, err := s.redisGetWithTTL(key)
 		if err != nil {
@@ -187,9 +187,9 @@ func (s *HybridStore) Get(key string) (string, string, error) {
 				return "", "", ErrKeyNotFound
 			}
 			if s.failOpen {
-				return "", "JG-EXT-602", ErrKeyNotFound
+				return "", config.CodeEXTStateDegraded, ErrKeyNotFound
 			}
-			return "", "JG-EXT-602", err
+			return "", config.CodeEXTStateDegraded, err
 		}
 
 		// If Redis reports the key expired between GET and PTTL (<= 0), do not return or cache it

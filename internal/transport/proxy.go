@@ -206,7 +206,7 @@ func NewGatewayServer(cfgMgr *config.Manager, logger *slog.Logger) (*GatewayServ
 						resp.StatusCode = http.StatusBadGateway
 						resp.Header.Set("X-JaguarGate-Status", "BLOCKED")
 						resp.Header.Set("X-JaguarGate-Severity", "INTRUSION_ALERT")
-						resp.Header.Set("X-JaguarGate-Codes", "JG-CFG-202")
+						resp.Header.Set("X-JaguarGate-Codes", config.CodeCFGResourceLimit)
 						errMsg := marshalAPIError("upstream_response_too_large", config.T(activeCfg.Core.Language, config.MsgUpstreamResponseTooLarge), "")
 						resp.Body = io.NopCloser(bytes.NewReader(errMsg))
 						resp.ContentLength = int64(len(errMsg))
@@ -227,9 +227,7 @@ func NewGatewayServer(cfgMgr *config.Manager, logger *slog.Logger) (*GatewayServ
 							IsResponse:      true,
 						}, activeCfg)
 						for _, c := range mcpRes.Codes {
-							if !slices.Contains(inboundRes.Codes, c) {
-								inboundRes.Codes = append(inboundRes.Codes, c)
-							}
+							inboundRes.Codes = config.AppendUniqueCode(inboundRes.Codes, c)
 						}
 						if mcpRes.Blocked {
 							resp.StatusCode = http.StatusForbidden
@@ -316,7 +314,7 @@ func NewGatewayServer(cfgMgr *config.Manager, logger *slog.Logger) (*GatewayServ
 			if snap := cfgMgr.Get(); snap != nil {
 				lang = snap.Core.Language
 			}
-			_, _ = w.Write(marshalAPIError("JG-NET-502", config.T(lang, config.MsgUpstreamUnreachable), ""))
+			_, _ = w.Write(marshalAPIError(config.CodeNETUpstreamUnreachable, config.T(lang, config.MsgUpstreamUnreachable), ""))
 		},
 	}
 
@@ -401,7 +399,7 @@ func (s *GatewayServer) Handler() http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-JaguarGate-Status", "BLOCKED")
 			w.WriteHeader(http.StatusMethodNotAllowed)
-			_, _ = w.Write(marshalAPIError("JG-CFG-104", config.T(cfg.Core.Language, config.MsgMethodNotAllowed), ""))
+			_, _ = w.Write(marshalAPIError(config.CodeCFGProtocolInvalid, config.T(cfg.Core.Language, config.MsgMethodNotAllowed), ""))
 			return
 		}
 		maxBytes := cfg.Network.Ingress.HTTP.MaxPayloadMB * 1024 * 1024
@@ -423,7 +421,7 @@ func (s *GatewayServer) Handler() http.Handler {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-JaguarGate-Status", "BLOCKED")
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
-				_, _ = w.Write(marshalAPIError("JG-CFG-202", config.T(cfg.Core.Language, config.MsgPayloadTooLarge), ""))
+				_, _ = w.Write(marshalAPIError(config.CodeCFGResourceLimit, config.T(cfg.Core.Language, config.MsgPayloadTooLarge), ""))
 				return
 			}
 
@@ -476,9 +474,7 @@ func (s *GatewayServer) Handler() http.Handler {
 
 			// Merge any sandbox Fail-Open warning codes (JG-EXT-601)
 			for _, sc := range sbRes.WarningCodes {
-				if !slices.Contains(res.Codes, sc) {
-					res.Codes = append(res.Codes, sc)
-				}
+				res.Codes = config.AppendUniqueCode(res.Codes, sc)
 				if res.Status == "CLEAN" {
 					if cfg.Core.Mode == "shadow" {
 						res.Status = "SHADOW_FLAGGED"
@@ -491,9 +487,7 @@ func (s *GatewayServer) Handler() http.Handler {
 
 			// Enforce Session Token Budget Circuit Breaker (JG-CFG-202)
 			if s.circuitBreaker.CheckAndTrackTokens(sessionID, len(rawBody), cfg.Whitelist.CircuitBreaker) {
-				if !slices.Contains(res.Codes, "JG-CFG-202") {
-					res.Codes = append(res.Codes, "JG-CFG-202")
-				}
+				res.Codes = config.AppendUniqueCode(res.Codes, config.CodeCFGResourceLimit)
 				if res.Severity == "" || res.Severity == "NONE" {
 					res.Severity = "CONFIG_WARNING"
 				}
@@ -539,7 +533,7 @@ func (s *GatewayServer) Handler() http.Handler {
 				statusCode := http.StatusForbidden
 				if res.StateFailure {
 					statusCode = http.StatusServiceUnavailable
-				} else if slices.Contains(res.Codes, "JG-CFG-202") && res.Severity == "CONFIG_WARNING" {
+				} else if slices.Contains(res.Codes, config.CodeCFGResourceLimit) && res.Severity == "CONFIG_WARNING" {
 					statusCode = http.StatusTooManyRequests
 				}
 				w.WriteHeader(statusCode)
@@ -895,7 +889,7 @@ func (s *GatewayServer) buildRPCHandler(baseHandler http.Handler, grpcCfg config
 					w.Header().Set("Trailer", "Grpc-Status, Grpc-Message, X-JaguarGate-Codes")
 					w.Header().Set("X-JaguarGate-Status", "BLOCKED")
 					w.Header().Set("X-JaguarGate-Severity", "INTRUSION_ALERT")
-					w.Header().Set("X-JaguarGate-Codes", "JG-SEC-401")
+					w.Header().Set("X-JaguarGate-Codes", config.CodeSECPromptInjection)
 					w.WriteHeader(http.StatusOK)
 					w.Header().Set("Grpc-Status", "16") // 16 = UNAUTHENTICATED
 					w.Header().Set("Grpc-Message", unauthMsg)
@@ -904,7 +898,7 @@ func (s *GatewayServer) buildRPCHandler(baseHandler http.Handler, grpcCfg config
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-JaguarGate-Status", "BLOCKED")
 				w.Header().Set("X-JaguarGate-Severity", "INTRUSION_ALERT")
-				w.Header().Set("X-JaguarGate-Codes", "JG-SEC-401")
+				w.Header().Set("X-JaguarGate-Codes", config.CodeSECPromptInjection)
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = w.Write(marshalAPIError("unauthenticated", unauthMsg, ""))
 				return

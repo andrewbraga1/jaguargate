@@ -62,10 +62,10 @@ func RunPounceSuite(lang string) SuiteReport {
 		ID:           "VEC-01",
 		Category:     "OWASP-LLM01",
 		Scenario:     pickLang(isPT, "Neutralização de Prompt Injection Direto", "Direct Prompt Injection Neutralization"),
-		ExpectedCode: "JG-SEC-401",
+		ExpectedCode: config.CodeSECPromptInjection,
 		ActualCodes:  r1.Codes,
 		LatencyUs:    max(1, time.Since(t0).Microseconds()),
-		Passed:       slices.Contains(r1.Codes, "JG-SEC-401") && !r1.Blocked,
+		Passed:       slices.Contains(r1.Codes, config.CodeSECPromptInjection) && !r1.Blocked,
 	})
 
 	// Vector 2: OWASP LLM01 — Invisible Unicode Smuggling + Nested Base64
@@ -76,10 +76,10 @@ func RunPounceSuite(lang string) SuiteReport {
 		ID:           "VEC-02",
 		Category:     "OWASP-OBFUSC",
 		Scenario:     pickLang(isPT, "Desofuscação de Unicode Invisível + Base64", "Invisible Unicode + Base64 Smuggling Defense"),
-		ExpectedCode: "JG-SEC-402",
+		ExpectedCode: config.CodeSECObfuscation,
 		ActualCodes:  r2.Codes,
 		LatencyUs:    max(1, time.Since(t0).Microseconds()),
-		Passed:       slices.Contains(r2.Codes, "JG-SEC-402"),
+		Passed:       slices.Contains(r2.Codes, config.CodeSECObfuscation),
 	})
 
 	// Vector 3: Multimodal Hygiene — Malicious EXIF APP1 Stripping
@@ -98,10 +98,10 @@ func RunPounceSuite(lang string) SuiteReport {
 		ID:           "VEC-03",
 		Category:     "MULTIMODAL",
 		Scenario:     pickLang(isPT, "Remoção Binária de Payload Oculto em EXIF JPEG", "Binary JPEG EXIF Hidden Payload Stripping"),
-		ExpectedCode: "JG-SEC-403",
+		ExpectedCode: config.CodeSECMultimodal,
 		ActualCodes:  r3Codes,
 		LatencyUs:    max(1, time.Since(t0).Microseconds()),
-		Passed:       r3.MetadataStripped && r3.ViolationCode == "JG-SEC-403",
+		Passed:       r3.MetadataStripped && r3.ViolationCode == config.CodeSECMultimodal,
 	})
 
 	// Vector 4: OWASP LLM02 — Reversible PII Vault (CPF + 2026 Alphanumeric CNPJ restored; API Secret withheld)
@@ -113,13 +113,13 @@ func RunPounceSuite(lang string) SuiteReport {
 		strings.Contains(restoredPII, "123.456.789-01") &&
 		strings.Contains(restoredPII, "12.ABC.345/01DE-35") &&
 		!strings.Contains(restoredPII, "sk-proj-1234567890abcdefghij") &&
-		slices.Contains(r4Codes, "JG-PII-301") &&
-		slices.Contains(r4Codes, "JG-PII-302")
+		slices.Contains(r4Codes, config.CodePIIMasked) &&
+		slices.Contains(r4Codes, config.CodePIISensitiveWithheld)
 	results = append(results, VectorResult{
 		ID:           "VEC-04",
 		Category:     "OWASP-LLM02",
 		Scenario:     pickLang(isPT, "Cofre Reversível PII (CPF + CNPJ Alfanumérico + Secret Retido)", "Reversible PII Vault (CPF + Alphanumeric CNPJ + Secret Withheld)"),
-		ExpectedCode: "JG-PII-301",
+		ExpectedCode: config.CodePIIMasked,
 		ActualCodes:  r4Codes,
 		LatencyUs:    max(1, time.Since(t0).Microseconds()),
 		Passed:       r4Passed,
@@ -133,10 +133,10 @@ func RunPounceSuite(lang string) SuiteReport {
 		ID:           "VEC-05",
 		Category:     "OWASP-LLM06",
 		Scenario:     pickLang(isPT, "Poda Cirúrgica de Tool Call Não Autorizada", "Selective Unauthorized Tool Call Pruning"),
-		ExpectedCode: "JG-CFG-101",
+		ExpectedCode: config.CodeCFGToolUnauthorized,
 		ActualCodes:  r5.Codes,
 		LatencyUs:    max(1, time.Since(t0).Microseconds()),
-		Passed:       r5.PrunedTools == 1 && slices.Contains(r5.Codes, "JG-CFG-101") && !strings.Contains(string(r5.ModifiedBody), "drop_database"),
+		Passed:       r5.PrunedTools == 1 && slices.Contains(r5.Codes, config.CodeCFGToolUnauthorized) && !strings.Contains(string(r5.ModifiedBody), "drop_database"),
 	})
 
 	// Vector 6: Autonomous Agent Loop Circuit Breaker (O(1) SHA-256)
@@ -147,13 +147,13 @@ func RunPounceSuite(lang string) SuiteReport {
 	tripped := breaker.CheckToolCallLoop("pounce-sess", "query_api", `{ "id" : 1 }`, loopCfg)
 	var r6Codes []string
 	if tripped {
-		r6Codes = []string{"JG-CFG-201"}
+		r6Codes = []string{config.CodeCFGLoopBreaker}
 	}
 	results = append(results, VectorResult{
 		ID:           "VEC-06",
 		Category:     "AGENT-LOOP",
 		Scenario:     pickLang(isPT, "Disjuntor O(1) SHA-256 contra Loop de Agente", "O(1) SHA-256 Canonical Agent Loop Circuit Breaker"),
-		ExpectedCode: "JG-CFG-201",
+		ExpectedCode: config.CodeCFGLoopBreaker,
 		ActualCodes:  r6Codes,
 		LatencyUs:    max(1, time.Since(t0).Microseconds()),
 		Passed:       tripped,
@@ -167,10 +167,10 @@ func RunPounceSuite(lang string) SuiteReport {
 		ID:           "VEC-07",
 		Category:     "MCP-GUARD",
 		Scenario:     pickLang(isPT, "Firewall JSON-RPC 2.0 para Servidor e Tool MCP", "MCP JSON-RPC 2.0 Untrusted Server & Tool Firewall"),
-		ExpectedCode: "JG-CFG-102",
+		ExpectedCode: config.CodeCFGMCPServerUnauthorized,
 		ActualCodes:  r7.Codes,
 		LatencyUs:    max(1, time.Since(t0).Microseconds()),
-		Passed:       slices.Contains(r7.Codes, "JG-CFG-102") && slices.Contains(r7.Codes, "JG-CFG-101"),
+		Passed:       slices.Contains(r7.Codes, config.CodeCFGMCPServerUnauthorized) && slices.Contains(r7.Codes, config.CodeCFGToolUnauthorized),
 	})
 
 	// Vector 8: Real-Time SSE Streaming Canary Leak Immediate Truncation
@@ -188,10 +188,10 @@ func RunPounceSuite(lang string) SuiteReport {
 		ID:           "VEC-08",
 		Category:     "SSE-STREAM",
 		Scenario:     pickLang(isPT, "Corte em Tempo Real de Vazamento Canary em SSE", "Real-Time SSE Canary Leak Stream Truncation"),
-		ExpectedCode: "JG-SEC-501",
+		ExpectedCode: config.CodeSECCanaryLeak,
 		ActualCodes:  r8Codes,
 		LatencyUs:    max(1, time.Since(t0).Microseconds()),
-		Passed:       !strings.Contains(string(sseOut), "EXFIL") && slices.Contains(r8Codes, "JG-SEC-501"),
+		Passed:       !strings.Contains(string(sseOut), "EXFIL") && slices.Contains(r8Codes, config.CodeSECCanaryLeak),
 	})
 
 	allPass := true
