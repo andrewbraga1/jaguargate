@@ -296,6 +296,7 @@ JaguarGate outputs all CLI tables and logs in **English (`en`)** by default for 
 - **SSE streaming (`n > 1`):** Streaming inspection processes 1 `choice` per SSE stream; `n > 1` independent parallel choice streams are not supported.
 - **Multimodal hygiene:** Validates magic bytes/MIME and strips EXIF/XMP metadata for JPEG/PNG; **WebP and PDF** undergo MIME/magic-byte validation only, without metadata stripping.
 - **Wasm sandbox:** Custom Wasm filters always execute in `fail_open` mode.
+- **Streaming `custom_patterns` / `pattern_overrides` contract:** SSE/NDJSON pre-sanitization holdback reassembles split secrets within a single token (delimited by whitespace or JSON punctuation, bounded by `guards.output_sanitizer.sliding_window_runes`, default `64` runes). Arbitrary regexes that span whitespace/quotes (e.g. `ACME KEY_123456`) or exceed `sliding_window_runes` are not guaranteed across mid-delimiter SSE splits; PEM private keys use a dedicated stateful parser independent of the 64-rune window.
 - **Token budget heuristic:** `max_tokens_per_session` uses a fast `bytes/4` estimate rather than provider-exact tokenization.
 - **Pilot scope:** The validated corporate pilot ([PILOT_USE_CASES_PT.md](docs/pilot/PILOT_USE_CASES_PT.md)) covers HTTP/SSE LLM traffic and MCP JSON-RPC 2.0 over HTTP/SSE; gRPC (`:4011`) and MCP `stdio` are outside the pilot validation scope.
 

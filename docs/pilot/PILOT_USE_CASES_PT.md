@@ -19,6 +19,7 @@ O JaguarGate opera como **camada complementar de política de tráfego e DLP em 
 - **Streaming SSE com 1 `choice` por stream:** A inspeção SSE processa 1 `choice` por stream; requisições com `n > 1` não são suportadas como streams independentes.
 - **Conteúdo visual e metadados WebP/PDF:** A higiene multimodal valida magic bytes/MIME e remove metadados EXIF/XMP em JPEG/PNG; **WebP e PDF** passam apenas por validação de MIME/magic bytes (sem remoção de metadados), e não há OCR ou inspeção semântica dentro de imagens/PDFs.
 - **Extensões Wasm sempre `fail_open`:** Filtros Wasm customizados executam sempre em modo `fail_open` (falhas no módulo Wasm não bloqueiam o tráfego).
+- **Contrato de `custom_patterns` / `pattern_overrides` em streaming:** Em SSE/NDJSON, a retenção pré-sanitização remonta segredos divididos dentro de um único token (delimitado por espaço/pontuação JSON, até `guards.output_sanitizer.sliding_window_runes`, padrão `64` runas). Padrões que cruzem espaços/aspas ou excedam essa janela não são garantidos entre cortes SSE no delimitador (chaves PEM possuem estado próprio independente da janela).
 - **Transportes fora do escopo do piloto:** O piloto validado cobre **HTTP/SSE e MCP JSON-RPC 2.0 sobre HTTP/SSE**; gRPC (`:4011`) e MCP `stdio` estão fora do escopo deste piloto.
 - **Estimativa operacional de tokens (`bytes/4`):** `max_tokens_per_session` atua como disjuntor operacional rápido baseado em estimativa de `bytes/4` por janela, não como bilhetagem financeira exata do provedor.
 

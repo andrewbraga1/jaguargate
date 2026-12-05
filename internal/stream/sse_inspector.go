@@ -775,7 +775,12 @@ func (s *SSEInspector) inspectStreamFragment(fragment string) (string, bool) {
 		}
 	}
 
-	inspectPart, incompleteVaultHold := splitIncompleteVaultTokenSuffix(combined)
+	maxWindowRunes := s.cfg.Guards.OutputSanitizer.SlidingWindowRunes
+	if maxWindowRunes <= 0 {
+		maxWindowRunes = 64
+	}
+
+	inspectPart, preHold := splitPreSanitizeHoldback(combined, s.canaryToken, s.cfg, maxWindowRunes)
 	cleaned, codes, leaked := guards.SanitizeOutputTextWithSession(s.sessionID, inspectPart, s.canaryToken, s.cfg, s.vault)
 	for _, c := range codes {
 		s.recordCode(c)
@@ -785,13 +790,8 @@ func (s *SSEInspector) inspectStreamFragment(fragment string) (string, bool) {
 		return "", false
 	}
 
-	maxWindowRunes := s.cfg.Guards.OutputSanitizer.SlidingWindowRunes
-	if maxWindowRunes <= 0 {
-		maxWindowRunes = 64
-	}
-
-	safeEmit, hold := splitHoldbackSuffix(cleaned, s.canaryToken, hasDynamicSecretDetectors(s.cfg), maxWindowRunes)
-	s.holdback = hold + incompleteVaultHold
+	safeEmit, postHold := splitHoldbackSuffix(cleaned, s.canaryToken, false, maxWindowRunes)
+	s.holdback = postHold + preHold
 
 	return safeEmit, true
 }
@@ -807,7 +807,15 @@ func (s *SSEInspector) inspectToolArgStreamFragment(tracker *streamToolCallTrack
 	combined := tracker.argHoldback + string(validBytes)
 	tracker.argHoldback = ""
 
-	inspectPart, incompleteVaultHold := splitIncompleteVaultTokenSuffix(combined)
+	maxWindowRunes := s.cfg.Guards.OutputSanitizer.SlidingWindowRunes
+	if maxWindowRunes <= 0 {
+		maxWindowRunes = 64
+	}
+
+	inspectPart, preHold := combined, ""
+	if !tracker.pemState.Active {
+		inspectPart, preHold = splitPreSanitizeHoldback(combined, s.canaryToken, s.cfg, maxWindowRunes)
+	}
 	cleaned, codes, leaked := guards.SanitizeOutputToolArgChunk(s.sessionID, inspectPart, s.canaryToken, s.cfg, s.vault, &tracker.pemState)
 	for _, c := range codes {
 		s.recordCode(c)
@@ -819,17 +827,12 @@ func (s *SSEInspector) inspectToolArgStreamFragment(tracker *streamToolCallTrack
 
 	isShadow := s.cfg != nil && s.cfg.Core.Mode == "shadow"
 	if tracker.pemState.Active && !isShadow {
-		tracker.argHoldback = incompleteVaultHold
+		tracker.argHoldback = preHold
 		return cleaned, true
 	}
 
-	maxWindowRunes := s.cfg.Guards.OutputSanitizer.SlidingWindowRunes
-	if maxWindowRunes <= 0 {
-		maxWindowRunes = 64
-	}
-
-	safeEmit, hold := splitHoldbackSuffix(cleaned, s.canaryToken, hasDynamicSecretDetectors(s.cfg), maxWindowRunes)
-	tracker.argHoldback = hold + incompleteVaultHold
+	safeEmit, postHold := splitHoldbackSuffix(cleaned, s.canaryToken, false, maxWindowRunes)
+	tracker.argHoldback = postHold + preHold
 
 	return safeEmit, true
 }
@@ -1201,6 +1204,18 @@ func splitIncompleteVaultTokenSuffix(s string) (string, string) {
 		}
 	}
 	return s[:idx], tail
+}
+
+func splitPreSanitizeHoldback(s, canary string, cfg *config.Config, maxRunes int) (string, string) {
+	if s == "" {
+		return "", ""
+	}
+	if canary != "" && strings.Contains(s, canary) {
+		return s, ""
+	}
+	part1, vaultHold := splitIncompleteVaultTokenSuffix(s)
+	inspectPart, tailHold := splitHoldbackSuffix(part1, canary, hasDynamicSecretDetectors(cfg), maxRunes)
+	return inspectPart, tailHold + vaultHold
 }
 
 func hasDynamicSecretDetectors(cfg *config.Config) bool {

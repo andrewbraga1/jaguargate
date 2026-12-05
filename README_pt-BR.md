@@ -296,6 +296,7 @@ O JaguarGate exibe todas as tabelas e saídas de CLI em **Inglês (`en`)** por p
 - **Streaming SSE (`n > 1`):** A inspeção em streaming processa 1 `choice` por stream SSE; múltiplos streams independentes (`n > 1`) não são suportados.
 - **Higiene multimodal:** Valida magic bytes/MIME e remove metadados EXIF/XMP em JPEG/PNG; **WebP e PDF** passam apenas por validação de MIME/magic bytes, sem remoção de metadados.
 - **Sandbox Wasm:** Filtros Wasm customizados operam sempre em modo `fail_open`.
+- **Contrato de `custom_patterns` / `pattern_overrides` em streaming:** A retenção pré-sanitização em SSE/NDJSON remonta segredos divididos dentro de um único token (delimitado por espaço ou pontuação JSON, limitado a `guards.output_sanitizer.sliding_window_runes`, padrão `64` runas). Regexes arbitrárias que cruzem espaços/aspas (ex.: `ACME KEY_123456`) ou excedam `sliding_window_runes` não são garantidas entre cortes no delimitador; chaves PEM usam parser stateful próprio independente da janela de 64 runas.
 - **Orçamento de tokens:** `max_tokens_per_session` usa estimativa rápida por `bytes/4`, não tokenização exata de faturamento do provedor.
 - **Escopo do piloto:** O piloto corporativo validado ([PILOT_USE_CASES_PT.md](docs/pilot/PILOT_USE_CASES_PT.md)) cobre tráfego HTTP/SSE de LLMs e MCP JSON-RPC 2.0 sobre HTTP/SSE; gRPC (`:4011`) e MCP `stdio` estão fora do escopo validado do piloto.
 

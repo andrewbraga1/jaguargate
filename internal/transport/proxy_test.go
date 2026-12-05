@@ -1413,6 +1413,10 @@ guards:
     restore_secrets: false
     pattern_overrides:
       api_secrets: '\bCUST_TOK_[0-9]{6}\b'
+    custom_patterns:
+      - name: "CORP_SECRET"
+        regex: 'CORP_SECRET_[0-9]+'
+        is_secret: true
 `, upstream.URL)
 	if err := os.WriteFile(cfgPath, []byte(yamlStr), 0600); err != nil {
 		t.Fatal(err)
@@ -1465,6 +1469,8 @@ guards:
 		{name: "split_after_prefix", chunks: []string{"Leaked override: CUST_TOK_", "654321 end"}, sendDone: true},
 		{name: "split_inside_digits", chunks: []string{"Leaked override: CUST_TOK_65", "4321 end"}, sendDone: true},
 		{name: "split_eof_without_done", chunks: []string{"Leaked override: CUST_TOK_", "654321 end"}, sendDone: false},
+		{name: "variable_regex_split_after_2_digits", chunks: []string{"Leaked override: CORP_SECRET_12", "3456 end"}, sendDone: true},
+		{name: "variable_regex_split_eof_without_done", chunks: []string{"Leaked override: CORP_SECRET_12", "3456 end"}, sendDone: false},
 	}
 
 	for _, sv := range sseVariants {

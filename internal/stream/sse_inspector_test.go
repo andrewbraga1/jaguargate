@@ -984,6 +984,7 @@ func TestPairedSSE_VaultTokenStatesCrossReplicaAndForged(t *testing.T) {
 	cfg.Guards.PIIVault.TTLSeconds = 10
 	cfg.Guards.PIIVault.CustomPatterns = []config.CustomPatternConfig{
 		{Name: "CORP_SECRET", Regex: `CORP_SECRET_[0-9]+`, IsSecret: true},
+		{Name: "HEX32_SECRET", Regex: `\b[0-9a-f]{32}\b`, IsSecret: true},
 	}
 
 	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -1075,19 +1076,15 @@ func TestPairedSSE_VaultTokenStatesCrossReplicaAndForged(t *testing.T) {
 	if strings.Contains(outExpiredCPF, "52998224725") || !strings.Contains(outExpiredCPF, realCPFToken) {
 		t.Fatalf("expected expired genuine CPF token to remain opaque %q, got out=%s", realCPFToken, outExpiredCPF)
 	}
-	// Expired genuine secret token: vault no longer restores or exempts it; if it contains a matching secret pattern it is redacted
+	// Expired genuine secret token: the EXACT SAME realSecretToken was exempt before TTL above,
+	// and after TTL it loses HasIssuedToken exemption so HEX32_SECRET redacts its 32-hex body with JG-SEC-503.
 	outExpiredSec, codesExpiredSec := runSSE("sess-owner", vaultB, "ExpiradoSec: "+realSecretToken[:midSec], realSecretToken[midSec:])
 	if strings.Contains(outExpiredSec, "112233") {
 		t.Fatalf("expired secret token leaked raw value: %s", outExpiredSec)
 	}
-	if !strings.Contains(outExpiredSec, "ExpiradoSec: ") {
-		t.Fatalf("expected prefix preserved on expired secret stream, got %s (codes=%v)", outExpiredSec, codesExpiredSec)
-	}
-	// Specifically verify loss of exemption when an expired/unverified token matches an active secret detector
-	unverifiedMatchingSecret := "<JG_PII_CORP_SECRET_999000_deadbeef>"
-	outLostExempt, codesLostExempt := runSSE("sess-owner", vaultB, "ExpLost: "+unverifiedMatchingSecret[:18], unverifiedMatchingSecret[18:])
-	if strings.Contains(outLostExempt, "CORP_SECRET_999000") || !slices.Contains(codesLostExempt, config.CodeSECOutputDLP) {
-		t.Fatalf("expected unverified/expired matching secret to trigger %s, got codes=%v out=%s", config.CodeSECOutputDLP, codesLostExempt, outLostExempt)
+	if !strings.Contains(outExpiredSec, "ExpiradoSec: ") || !slices.Contains(codesExpiredSec, config.CodeSECOutputDLP) {
+		t.Fatalf("expected same genuine secret token to lose exemption after TTL and trigger %s, got codes=%v out=%s",
+			config.CodeSECOutputDLP, codesExpiredSec, outExpiredSec)
 	}
 }
 
@@ -1103,6 +1100,7 @@ func TestPairedSSE_ToolArgsVaultStatesAnd80ByteBoundary(t *testing.T) {
 	cfg.Guards.PIIVault.TTLSeconds = 10
 	cfg.Guards.PIIVault.CustomPatterns = []config.CustomPatternConfig{
 		{Name: "CORP_SECRET", Regex: `CORP_SECRET_[0-9]+`, IsSecret: true},
+		{Name: "HEX32_SECRET", Regex: `\b[0-9a-f]{32}\b`, IsSecret: true},
 	}
 
 	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -1244,6 +1242,177 @@ func TestPairedSSE_ToolArgsVaultStatesAnd80ByteBoundary(t *testing.T) {
 	head81, hold81 := splitIncompleteVaultTokenSuffix(over80)
 	if head81 != over80 || hold81 != "" {
 		t.Fatalf("expected >80-byte incomplete token not to buffer indefinitely, got headLen=%d hold=%q", len(head81), hold81)
+	}
+}
+
+func TestPairedSSE_VariableLengthCustomSecretAllCutPoints(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ApplyPreset()
+	cfg.Core.Mode = "sanitize_and_warn"
+	cfg.Whitelist.EnforceToolWhitelist = true
+	cfg.Whitelist.AllowedTools = []string{"lookup_customer"}
+	cfg.Guards.PIIVault.Enabled = true
+	cfg.Guards.PIIVault.RestoreSecrets = false
+	cfg.Guards.PIIVault.CustomPatterns = []config.CustomPatternConfig{
+		{Name: "CORP_SECRET", Regex: `CORP_SECRET_[0-9]+`, IsSecret: true},
+	}
+
+	vault := guards.NewPIIVault()
+	expectedMarker := config.T("en", config.MsgRestrictedSecret)
+	secret := "CORP_SECRET_123456"
+
+	// Cut points covering before prefix, inside prefix, after "_", and after 1..5 digits
+	cutOffsets := []int{0, 5, 12, 13, 14, 15, 16, 17}
+
+	for _, cut := range cutOffsets {
+		for _, sendDone := range []bool{true, false} {
+			modeName := fmt.Sprintf("cut_%d_done_%v", cut, sendDone)
+
+			t.Run("delta_content/"+modeName, func(t *testing.T) {
+				part1 := "Prefix " + secret[:cut]
+				part2 := secret[cut:] + " end"
+
+				var sse strings.Builder
+				fmt.Fprintf(&sse, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", part1)
+				fmt.Fprintf(&sse, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", part2)
+				if sendDone {
+					sse.WriteString("data: [DONE]\n\n")
+				}
+
+				trailers := make(http.Header)
+				insp := NewSSEInspector(io.NopCloser(strings.NewReader(sse.String())), &cfg, vault, guards.InspectionResult{SessionID: "sess-pf04-txt"}, trailers)
+				outBytes, err := io.ReadAll(insp)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var decoded strings.Builder
+				for _, ln := range strings.Split(string(outBytes), "\n") {
+					if !strings.HasPrefix(ln, "data: ") || ln == "data: [DONE]" {
+						continue
+					}
+					var ev struct {
+						Choices []struct {
+							Delta struct {
+								Content string `json:"content"`
+							} `json:"delta"`
+						} `json:"choices"`
+					}
+					if json.Unmarshal([]byte(strings.TrimPrefix(ln, "data: ")), &ev) == nil && len(ev.Choices) > 0 {
+						decoded.WriteString(ev.Choices[0].Delta.Content)
+					}
+				}
+
+				want := "Prefix " + expectedMarker + " end"
+				if decoded.String() != want {
+					t.Fatalf("PF-04 delta.content %s mismatch:\n  got:  %q\n  want: %q", modeName, decoded.String(), want)
+				}
+				if !strings.Contains(trailers.Get("X-JaguarGate-Codes"), config.CodeSECOutputDLP) {
+					t.Fatalf("PF-04 delta.content %s expected %s trailer, got %q", modeName, config.CodeSECOutputDLP, trailers.Get("X-JaguarGate-Codes"))
+				}
+			})
+
+			t.Run("openai_function_arguments/"+modeName, func(t *testing.T) {
+				arg1 := `{"note":"Prefix ` + secret[:cut]
+				arg2 := secret[cut:] + ` end"}`
+
+				var sse strings.Builder
+				fmt.Fprintf(&sse, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup_customer\",\"arguments\":%q}}]}}]}\n\n", arg1)
+				fmt.Fprintf(&sse, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":%q}}]}}]}\n\n", arg2)
+				if sendDone {
+					sse.WriteString("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+					sse.WriteString("data: [DONE]\n\n")
+				}
+
+				trailers := make(http.Header)
+				insp := NewSSEInspector(io.NopCloser(strings.NewReader(sse.String())), &cfg, vault, guards.InspectionResult{SessionID: "sess-pf04-oai"}, trailers)
+				outBytes, err := io.ReadAll(insp)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var argsOut strings.Builder
+				for _, ln := range strings.Split(string(outBytes), "\n") {
+					if !strings.HasPrefix(ln, "data: ") || ln == "data: [DONE]" {
+						continue
+					}
+					var ev struct {
+						Choices []struct {
+							Delta struct {
+								ToolCalls []struct {
+									Function struct {
+										Arguments string `json:"arguments"`
+									} `json:"function"`
+								} `json:"tool_calls"`
+							} `json:"delta"`
+						} `json:"choices"`
+					}
+					if json.Unmarshal([]byte(strings.TrimPrefix(ln, "data: ")), &ev) == nil && len(ev.Choices) > 0 && len(ev.Choices[0].Delta.ToolCalls) > 0 {
+						argsOut.WriteString(ev.Choices[0].Delta.ToolCalls[0].Function.Arguments)
+					}
+				}
+
+				var parsed map[string]string
+				if err := json.Unmarshal([]byte(argsOut.String()), &parsed); err != nil {
+					t.Fatalf("PF-04 openai arguments %s invalid JSON %q: %v", modeName, argsOut.String(), err)
+				}
+				want := "Prefix " + expectedMarker + " end"
+				if parsed["note"] != want {
+					t.Fatalf("PF-04 openai arguments %s mismatch: got %q, want %q", modeName, parsed["note"], want)
+				}
+				if !strings.Contains(trailers.Get("X-JaguarGate-Codes"), config.CodeSECOutputDLP) {
+					t.Fatalf("PF-04 openai arguments %s expected %s trailer, got %q", modeName, config.CodeSECOutputDLP, trailers.Get("X-JaguarGate-Codes"))
+				}
+			})
+
+			t.Run("anthropic_partial_json/"+modeName, func(t *testing.T) {
+				arg1 := `{"note":"Prefix ` + secret[:cut]
+				arg2 := secret[cut:] + ` end"}`
+
+				var sse strings.Builder
+				sse.WriteString("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lookup_customer\",\"input\":{}}}\n\n")
+				fmt.Fprintf(&sse, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":%q}}\n\n", arg1)
+				fmt.Fprintf(&sse, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":%q}}\n\n", arg2)
+				if sendDone {
+					sse.WriteString("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+					sse.WriteString("data: [DONE]\n\n")
+				}
+
+				trailers := make(http.Header)
+				insp := NewSSEInspector(io.NopCloser(strings.NewReader(sse.String())), &cfg, vault, guards.InspectionResult{SessionID: "sess-pf04-ant"}, trailers)
+				outBytes, err := io.ReadAll(insp)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var argsOut strings.Builder
+				for _, ln := range strings.Split(string(outBytes), "\n") {
+					if !strings.HasPrefix(ln, "data: ") || ln == "data: [DONE]" {
+						continue
+					}
+					var ev struct {
+						Delta struct {
+							PartialJSON string `json:"partial_json"`
+						} `json:"delta"`
+					}
+					if json.Unmarshal([]byte(strings.TrimPrefix(ln, "data: ")), &ev) == nil {
+						argsOut.WriteString(ev.Delta.PartialJSON)
+					}
+				}
+
+				var parsed map[string]string
+				if err := json.Unmarshal([]byte(argsOut.String()), &parsed); err != nil {
+					t.Fatalf("PF-04 anthropic partial_json %s invalid JSON %q: %v", modeName, argsOut.String(), err)
+				}
+				want := "Prefix " + expectedMarker + " end"
+				if parsed["note"] != want {
+					t.Fatalf("PF-04 anthropic partial_json %s mismatch: got %q, want %q", modeName, parsed["note"], want)
+				}
+				if !strings.Contains(trailers.Get("X-JaguarGate-Codes"), config.CodeSECOutputDLP) {
+					t.Fatalf("PF-04 anthropic partial_json %s expected %s trailer, got %q", modeName, config.CodeSECOutputDLP, trailers.Get("X-JaguarGate-Codes"))
+				}
+			})
+		}
 	}
 }
 
