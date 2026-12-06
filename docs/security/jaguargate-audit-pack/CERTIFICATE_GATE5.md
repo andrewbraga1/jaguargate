@@ -7,7 +7,7 @@
 ========================================================================================
 
   TARGET ARTIFACT      : JaguarGate Reverse Proxy & LLM/MCP Policy Gateway
-  TARGET COMMIT        : 4181c65e5313676caa628f3bd59862eee6d44a03 (clean worktree)
+  TARGET COMMIT        : 323b2f55ee8c3bf7b237fbf755c6640fe777c913 (clean worktree)
   TARGET RUNTIME       : Go 1.26 Static Binary (CGO_ENABLED=0, GoSec 0 Issues / 0 Nosec)
   CONFIG PRESET        : balanced (mode=sanitize_and_warn, restore_on_output=true,
                          restore_secrets=false, entities: CPF+Mod11, CNPJ, Phone BR,
