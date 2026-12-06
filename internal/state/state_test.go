@@ -339,6 +339,37 @@ func TestGLOBAL05_TwoReplicaRedisL1CacheNeverExtendsTTL(t *testing.T) {
 	}
 }
 
+func TestReadRESPReply_BoundsValidation(t *testing.T) {
+	t.Run("nil_bulk_string", func(t *testing.T) {
+		val, err := readRESPReply(bufio.NewReader(strings.NewReader("$-1\r\n")))
+		if !errors.Is(err, ErrKeyNotFound) || val != "" {
+			t.Fatalf("expected ErrKeyNotFound for $-1, got val=%q err=%v", val, err)
+		}
+	})
+
+	t.Run("negative_bulk_length_no_panic", func(t *testing.T) {
+		for _, raw := range []string{"$-2\r\n", "$-999\r\n"} {
+			if _, err := readRESPReply(bufio.NewReader(strings.NewReader(raw))); err == nil {
+				t.Fatalf("expected error for malformed bulk reply %q, got nil", raw)
+			}
+		}
+	})
+
+	t.Run("oversized_bulk_length_no_oom", func(t *testing.T) {
+		raw := fmt.Sprintf("$%d\r\n", maxRESPBulkBytes+1)
+		if _, err := readRESPReply(bufio.NewReader(strings.NewReader(raw))); err == nil {
+			t.Fatalf("expected error for oversized bulk reply %q, got nil", raw)
+		}
+	})
+
+	t.Run("valid_bulk_string", func(t *testing.T) {
+		val, err := readRESPReply(bufio.NewReader(strings.NewReader("$2\r\nok\r\n")))
+		if err != nil || val != "ok" {
+			t.Fatalf("expected 'ok' with nil err, got val=%q err=%v", val, err)
+		}
+	})
+}
+
 func BenchmarkAESGCMSealOpen(b *testing.B) {
 	b.Setenv("BENCH_AES_KEY", "jaguargate-benchmark-aes-256-gcm-secret-key")
 	store, err := NewHybridStore(config.StateStoreConfig{

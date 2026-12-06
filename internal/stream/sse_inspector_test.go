@@ -983,8 +983,8 @@ func TestPairedSSE_VaultTokenStatesCrossReplicaAndForged(t *testing.T) {
 	cfg.Guards.PIIVault.RestoreSecrets = false
 	cfg.Guards.PIIVault.TTLSeconds = 10
 	cfg.Guards.PIIVault.CustomPatterns = []config.CustomPatternConfig{
+		{Name: "SECRET_TOKEN_PROBE", Regex: `\x3cJG_PII_CORP_SECRET_[0-9a-f]{32}\x3e`, IsSecret: true},
 		{Name: "CORP_SECRET", Regex: `CORP_SECRET_[0-9]+`, IsSecret: true},
-		{Name: "HEX32_SECRET", Regex: `\b[0-9a-f]{32}\b`, IsSecret: true},
 	}
 
 	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -1039,6 +1039,10 @@ func TestPairedSSE_VaultTokenStatesCrossReplicaAndForged(t *testing.T) {
 		return decoded.String(), codes
 	}
 
+	if !vaultB.HasIssuedToken("sess-owner", realSecretToken) {
+		t.Fatalf("expected vaultB.HasIssuedToken to be true before TTL for %q", realSecretToken)
+	}
+
 	// 1. Genuine PII token split mid-token across SSE chunks restored by replica B via L2 for owning session
 	mid := len(realCPFToken) / 2
 	outOwner, codesOwner := runSSE("sess-owner", vaultB, "Seu CPF: "+realCPFToken[:mid], realCPFToken[mid:]+".")
@@ -1046,10 +1050,10 @@ func TestPairedSSE_VaultTokenStatesCrossReplicaAndForged(t *testing.T) {
 		t.Fatalf("expected replica B SSE to restore owning PII without codes, got codes=%v out=%s", codesOwner, outOwner)
 	}
 
-	// 2. Genuine secret token echoed in SSE stays withheld without false JG-SEC-503
+	// 2. Genuine secret token echoed in SSE stays withheld without false JG-SEC-503 (even though SECRET_TOKEN_PROBE matches its shape)
 	midSec := len(realSecretToken) / 2
 	outSec, codesSec := runSSE("sess-owner", vaultB, "Segredo: "+realSecretToken[:midSec], realSecretToken[midSec:]+".")
-	if strings.Contains(outSec, "112233") || !strings.Contains(outSec, realSecretToken) || slices.Contains(codesSec, config.CodeSECOutputDLP) {
+	if outSec != "Segredo: "+realSecretToken+"." || slices.Contains(codesSec, config.CodeSECOutputDLP) {
 		t.Fatalf("expected genuine secret token to remain withheld without JG-SEC-503, got codes=%v out=%s", codesSec, outSec)
 	}
 
@@ -1077,13 +1081,14 @@ func TestPairedSSE_VaultTokenStatesCrossReplicaAndForged(t *testing.T) {
 		t.Fatalf("expected expired genuine CPF token to remain opaque %q, got out=%s", realCPFToken, outExpiredCPF)
 	}
 	// Expired genuine secret token: the EXACT SAME realSecretToken was exempt before TTL above,
-	// and after TTL it loses HasIssuedToken exemption so HEX32_SECRET redacts its 32-hex body with JG-SEC-503.
-	outExpiredSec, codesExpiredSec := runSSE("sess-owner", vaultB, "ExpiradoSec: "+realSecretToken[:midSec], realSecretToken[midSec:])
-	if strings.Contains(outExpiredSec, "112233") {
-		t.Fatalf("expired secret token leaked raw value: %s", outExpiredSec)
+	// and after TTL HasIssuedToken returns false so SECRET_TOKEN_PROBE deterministically redacts it with JG-SEC-503.
+	if vaultB.HasIssuedToken("sess-owner", realSecretToken) {
+		t.Fatalf("expected vaultB.HasIssuedToken to be false after TTL for %q", realSecretToken)
 	}
-	if !strings.Contains(outExpiredSec, "ExpiradoSec: ") || !slices.Contains(codesExpiredSec, config.CodeSECOutputDLP) {
-		t.Fatalf("expected same genuine secret token to lose exemption after TTL and trigger %s, got codes=%v out=%s",
+	expectedMarker := config.T("en", config.MsgRestrictedSecret)
+	outExpiredSec, codesExpiredSec := runSSE("sess-owner", vaultB, "ExpiradoSec: "+realSecretToken[:midSec], realSecretToken[midSec:])
+	if outExpiredSec != "ExpiradoSec: "+expectedMarker || !slices.Contains(codesExpiredSec, config.CodeSECOutputDLP) {
+		t.Fatalf("expected same genuine secret token to lose exemption after TTL and redact cleanly with %s, got codes=%v out=%q",
 			config.CodeSECOutputDLP, codesExpiredSec, outExpiredSec)
 	}
 }
@@ -1099,8 +1104,8 @@ func TestPairedSSE_ToolArgsVaultStatesAnd80ByteBoundary(t *testing.T) {
 	cfg.Guards.PIIVault.RestoreSecrets = false
 	cfg.Guards.PIIVault.TTLSeconds = 10
 	cfg.Guards.PIIVault.CustomPatterns = []config.CustomPatternConfig{
+		{Name: "SECRET_TOKEN_PROBE", Regex: `\x3cJG_PII_CORP_SECRET_[0-9a-f]{32}\x3e`, IsSecret: true},
 		{Name: "CORP_SECRET", Regex: `CORP_SECRET_[0-9]+`, IsSecret: true},
-		{Name: "HEX32_SECRET", Regex: `\b[0-9a-f]{32}\b`, IsSecret: true},
 	}
 
 	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
@@ -1225,11 +1230,37 @@ func TestPairedSSE_ToolArgsVaultStatesAnd80ByteBoundary(t *testing.T) {
 		t.Fatalf("Anthropic partial_json forged placeholder bypassed DLP: codes=%v args=%s", antForgedCodes, antForged)
 	}
 
-	// 3. Expired genuine token in tool_args loses restoration
+	// 3. Expired genuine tokens (CPF + secret) in OpenAI & Anthropic tool_args lose restoration/exemption
+	if !vault.HasIssuedToken("sess-tool-args", realSecretToken) {
+		t.Fatalf("expected HasIssuedToken=true before TTL for %q", realSecretToken)
+	}
 	now = t0.Add(11 * time.Second)
+	if vault.HasIssuedToken("sess-tool-args", realSecretToken) {
+		t.Fatalf("expected HasIssuedToken=false after TTL for %q", realSecretToken)
+	}
+	expectedMarker := config.T("en", config.MsgRestrictedSecret)
+
 	oaiExp, _ := runOpenAIToolArgs("sess-tool-args", `{"cpf":"`+realCPFToken[:midCPF], realCPFToken[midCPF:]+`"}`)
 	if strings.Contains(oaiExp, "52998224725") || !strings.Contains(oaiExp, realCPFToken) {
 		t.Fatalf("expired token should remain opaque in tool_args, got %s", oaiExp)
+	}
+
+	oaiExpSec, oaiExpSecCodes := runOpenAIToolArgs("sess-tool-args", `{"keep":"ok","sec":"`+realSecretToken[:midSec], realSecretToken[midSec:]+`"}`)
+	var oaiParsed map[string]string
+	if err := json.Unmarshal([]byte(oaiExpSec), &oaiParsed); err != nil {
+		t.Fatalf("expired OpenAI secret tool_args produced invalid JSON %q: %v", oaiExpSec, err)
+	}
+	if oaiParsed["keep"] != "ok" || oaiParsed["sec"] != expectedMarker || !slices.Contains(oaiExpSecCodes, config.CodeSECOutputDLP) {
+		t.Fatalf("expired genuine secret in OpenAI tool_args did not lose exemption cleanly: codes=%v parsed=%v", oaiExpSecCodes, oaiParsed)
+	}
+
+	antExpSec, antExpSecCodes := runAnthropicToolArgs("sess-tool-args", `{"keep":"ok","sec":"`+realSecretToken[:midSec], realSecretToken[midSec:]+`"}`)
+	var antParsed map[string]string
+	if err := json.Unmarshal([]byte(antExpSec), &antParsed); err != nil {
+		t.Fatalf("expired Anthropic secret tool_args produced invalid JSON %q: %v", antExpSec, err)
+	}
+	if antParsed["keep"] != "ok" || antParsed["sec"] != expectedMarker || !slices.Contains(antExpSecCodes, config.CodeSECOutputDLP) {
+		t.Fatalf("expired genuine secret in Anthropic tool_args did not lose exemption cleanly: codes=%v parsed=%v", antExpSecCodes, antParsed)
 	}
 
 	// 4. Direct helper boundary check for maxIncompleteVaultTokenBytes (80 bytes)

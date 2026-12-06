@@ -27,6 +27,7 @@ const (
 	defaultStoreTTL = 5 * time.Minute
 	maxL1CacheTTL   = 60 * time.Second
 	redisIOTimeout  = 25 * time.Millisecond
+	maxRESPBulkBytes = 16 * 1024 * 1024 // 16 MiB cap prevents OOM/panic on malformed RESP bulk lengths
 )
 
 var (
@@ -463,6 +464,9 @@ func readRESPReply(r *bufio.Reader) (string, error) {
 		}
 		if length == -1 {
 			return "", ErrKeyNotFound
+		}
+		if length < 0 || length > maxRESPBulkBytes {
+			return "", fmt.Errorf("invalid RESP bulk length: %d", length)
 		}
 		buf := make([]byte, length+2)
 		if _, err := io.ReadFull(r, buf); err != nil {
